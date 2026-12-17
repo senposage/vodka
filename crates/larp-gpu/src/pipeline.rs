@@ -352,17 +352,16 @@ impl Shader {
                     let c = larp_shader::Container::parse(&self.container).ok()?;
                     let programs = c.part(larp_shader::FourCC::DXIL)
                         .and_then(|part| larp_shader::native_programs(part.data).ok()).unwrap_or_default();
-                    // NTC inference is inlined by DXC. A shader containing many
-                    // sample sites can expand to gigabytes even with vectorized
-                    // channel decoding. Keep complex shaders on the native path
-                    // until the decoder can be shared without that expansion.
+                    // Bound the number of sample sites while the shared NTC
+                    // decoder is evaluated on more hardware and workloads.
+                    let limit = 32;
                     let sample_sites = programs.iter()
                         .flat_map(|program| larp_shader::gfx10::decode(&program.code).unwrap_or_default())
                         .filter(|inst| inst.name().is_some_and(|name| matches!(name,
                             "image_sample" | "image_sample_l" | "image_sample_lz")))
-                        .take(2).count();
-                    if sample_sites > 1 {
-                        tracing::info!(hash = %self.hash, "NTC shader has multiple sample sites; retaining native pipeline");
+                        .take(limit + 1).count();
+                    if sample_sites > limit {
+                        tracing::info!(hash = %self.hash, sample_sites, limit, "NTC shader exceeds sample-site limit; retaining native pipeline");
                         return None;
                     }
                     let host = crate::shader_cache::host_shader_ntc(&self.container).ok()?;
@@ -1094,14 +1093,14 @@ pub(crate) fn ntc_pipeline(this: This, seen_verified: bool) -> Option<Arc<make::
     }
     let host = make::peek(&entry.pending)?;
     let mapped = host.stages.iter().any(|stage| stage.shader.stage == "pixel" &&
-        stage.translated().host.user_data.iter().any(|word|
+        stage.translated().ntc_exclusive && stage.translated().host.user_data.iter().any(|word|
             word.root == larp_shader::RootType::Other(larp_shader::emit::USER_NTC_MAP)));
     if !mapped {
         if !entry.announced {
             entry.announced = true;
             tracing::warn!(pipeline = %entry.pending.key(),
                 stages = ?host.stages.iter().map(|stage| (stage.shader.stage, &stage.shader.hash, stage.lean, stage.fallback, stage.quad)).collect::<Vec<_>>(),
-                "NTC pipeline lacks mapped sampling; keeping native pipeline");
+                "NTC pipeline cannot replace native texture safely; keeping native pipeline");
         }
         return None;
     }

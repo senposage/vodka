@@ -7,47 +7,58 @@ int ntc_address(int p, int size, bool wrap) {
     return ((p % size) + size) % size;
 }
 
-float4 ntc_texel(NtcTextureSetConstants set, Texture2DArray<float4> latent, SamplerState sampler,
-                ByteAddressBuffer weights, int2 pos, int mip, uint flags) {
+// Keep one scalar-argument inference body in the final DXIL. Returning a
+// vector from a non-inlined DXIL function is rejected by the validator, so
+// the four results are scalar out parameters instead.
+[noinline] void ntc_texel_shared(uint latentIndex, uint weightIndex, uint constantIndex, uint samplerIndex,
+                                  int x, int y, int mip, uint flags,
+                                  out float r, out float g, out float b, out float a) {
+    Texture2DArray<float4> latent = ResourceDescriptorHeap[NonUniformResourceIndex(latentIndex)];
+    ByteAddressBuffer weights = ResourceDescriptorHeap[NonUniformResourceIndex(weightIndex)];
+    ConstantBuffer<NtcTextureSetConstants> set = ResourceDescriptorHeap[NonUniformResourceIndex(constantIndex)];
+    SamplerState sampler = SamplerDescriptorHeap[NonUniformResourceIndex(samplerIndex)];
     int2 dims = NtcGetTextureDimensions(set, mip);
-    pos = int2(ntc_address(pos.x, dims.x, (flags & 1) != 0), ntc_address(pos.y, dims.y, (flags & 2) != 0));
+    int2 pos = int2(ntc_address(x, dims.x, (flags & 1) != 0), ntc_address(y, dims.y, (flags & 2) != 0));
     float values[NTC_MLP_OUTPUT_CHANNELS];
     bool ok = NtcSampleTextureSet(set, latent, sampler, weights, 0, pos, mip, false, values);
-    if (!ok) return 0;
-    float4 value = saturate(float4(values[0], values[1], values[2], values[3]));
-    if ((flags & 4) != 0) value.rgb = float3(NtcSrgbColorSpace::Decode(value.r),
-        NtcSrgbColorSpace::Decode(value.g), NtcSrgbColorSpace::Decode(value.b));
-    return value;
+    r = ok ? saturate(values[0]) : 0;
+    g = ok ? saturate(values[1]) : 0;
+    b = ok ? saturate(values[2]) : 0;
+    a = ok ? saturate(values[3]) : 0;
+    if ((flags & 4) != 0) { r = NtcSrgbColorSpace::Decode(r); g = NtcSrgbColorSpace::Decode(g); b = NtcSrgbColorSpace::Decode(b); }
 }
 
-float4 ntc_bilinear(NtcTextureSetConstants set, Texture2DArray<float4> latent, SamplerState sampler,
-                   ByteAddressBuffer weights, float2 uv, int mip, uint flags) {
+float4 ntc_texel(uint latentIndex, uint weightIndex, uint constantIndex, uint samplerIndex, int2 pos, int mip, uint flags) {
+    float r, g, b, a;
+    ntc_texel_shared(latentIndex, weightIndex, constantIndex, samplerIndex, pos.x, pos.y, mip, flags, r, g, b, a);
+    return float4(r, g, b, a);
+}
+
+float4 ntc_bilinear(NtcTextureSetConstants set, uint latentIndex, uint weightIndex, uint constantIndex,
+                    uint samplerIndex, float2 uv, int mip, uint flags) {
     float2 coord = uv * float2(NtcGetTextureDimensions(set, mip)) - 0.5;
     int2 p = int2(floor(coord));
     float2 f = frac(coord);
-    float4 a = ntc_texel(set, latent, sampler, weights, p, mip, flags);
-    float4 b = ntc_texel(set, latent, sampler, weights, p + int2(1, 0), mip, flags);
-    float4 c = ntc_texel(set, latent, sampler, weights, p + int2(0, 1), mip, flags);
-    float4 d = ntc_texel(set, latent, sampler, weights, p + int2(1, 1), mip, flags);
+    float4 a = ntc_texel(latentIndex, weightIndex, constantIndex, samplerIndex, p, mip, flags);
+    float4 b = ntc_texel(latentIndex, weightIndex, constantIndex, samplerIndex, p + int2(1, 0), mip, flags);
+    float4 c = ntc_texel(latentIndex, weightIndex, constantIndex, samplerIndex, p + int2(0, 1), mip, flags);
+    float4 d = ntc_texel(latentIndex, weightIndex, constantIndex, samplerIndex, p + int2(1, 1), mip, flags);
     return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
 }
 
 float4 vodka_ntc_sample_vector(uint latentIndex, uint weightIndex, uint constantIndex, uint samplerIndex,
                                float u, float v, float gameLod, uint firstGameMip, uint channel, uint flags) {
-    Texture2DArray<float4> latent = ResourceDescriptorHeap[NonUniformResourceIndex(latentIndex)];
-    ByteAddressBuffer weights = ResourceDescriptorHeap[NonUniformResourceIndex(weightIndex)];
     ConstantBuffer<NtcTextureSetConstants> set = ResourceDescriptorHeap[NonUniformResourceIndex(constantIndex)];
-    SamplerState sampler = SamplerDescriptorHeap[NonUniformResourceIndex(samplerIndex)];
     int count = NtcGetTextureMipLevels(set);
     float lod = clamp(gameLod - float(firstGameMip), 0.0, float(count - 1));
     if ((flags & 32) != 0) {
         int mip = min(int(floor(lod + 0.5)), count - 1);
         int2 pos = int2(floor(float2(u, v) * float2(NtcGetTextureDimensions(set, mip))));
-        return ntc_texel(set, latent, sampler, weights, pos, mip, flags);
+        return ntc_texel(latentIndex, weightIndex, constantIndex, samplerIndex, pos, mip, flags);
     }
     int lo = int(floor(lod)), hi = min(lo + 1, count - 1);
-    float4 a = ntc_bilinear(set, latent, sampler, weights, float2(u, v), lo, flags);
-    float4 b = ntc_bilinear(set, latent, sampler, weights, float2(u, v), hi, flags);
+    float4 a = ntc_bilinear(set, latentIndex, weightIndex, constantIndex, samplerIndex, float2(u, v), lo, flags);
+    float4 b = ntc_bilinear(set, latentIndex, weightIndex, constantIndex, samplerIndex, float2(u, v), hi, flags);
     return lerp(a, b, frac(lod));
 }
 

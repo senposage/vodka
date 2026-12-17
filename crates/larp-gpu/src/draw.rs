@@ -2636,7 +2636,10 @@ impl State {
         // its old mapping on every miss so subsequent draw snapshots cannot
         // sample the texture formerly at that slot.
         let candidate = (|| {
-            if !NTC_STAGE_VARIANT.get() { return None; }
+            // Without complete pixel-shader coverage the native allocation
+            // cannot be promoted away. Avoid adding an NTC duplicate that
+            // would increase VRAM while leaving the original resident.
+            if !NTC_STAGE_VARIANT.get() || !NTC_STAGE_EXCLUSIVE.get() { return None; }
             let resident = crate::ntc::request_resident(view)?;
             let View::Placed(false, resource, desc) = view else { return None };
             let identity = crate::mips::ntc_identity(view)?;
