@@ -264,6 +264,11 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'integer', min: 1, max: 32,
   },
   {
+    key: 'ntcInGameWorkers', label: 'NTC in-game workers',
+    description: 'Maximum concurrent background texture conversions while playing.',
+    control: 'integer', min: 1, max: 32,
+  },
+  {
     key: 'ntcGpuThreshold', label: 'NTC in-game GPU threshold',
     description: 'Pause background conversion at or above this GPU utilization.',
     control: 'integer', min: 1, max: 100, unit: '%',
@@ -567,6 +572,7 @@ export const advancedEngineFields: string[] = [
   'ntcMode',
   'ntcStartupSeconds',
   'ntcStartupWorkers',
+  'ntcInGameWorkers',
   'ntcGpuThreshold',
   'gpuCrashDiagnostics',
   'subrenderWorkers',

@@ -6,7 +6,7 @@ The launcher can configure an NTC-enabled core under Settings → Advanced →
 Neural texture compression. Auto detects the NTC runtime, shader binaries, DXC
 and helper scripts next to the core or in its parent folder. On reports missing
 files; Off keeps native textures. The launcher also exposes the startup time
-limit, startup worker count and in-game GPU threshold. Python with Pillow must
+limit, startup and in-game worker counts, and in-game GPU threshold. Python with Pillow must
 be available in `python/` beside the NTC bundle or on PATH; alternatively,
 `VODKA_NTC_PYTHON` can name the Python executable.
 The NTC cache remains separate from the shader cache and saved games.
@@ -194,25 +194,30 @@ The default is 360 seconds; `VODKA_NTC_STARTUP_SECONDS` sets the limit from 0
 attempts; by default the time budget is the only limit. This pass can only
 query textures recorded on earlier loads. Newly streamed textures are queued
 as they are encountered. Loading uses up to 24 workers without a GPU usage
-gate; `VODKA_NTC_STARTUP_WORKERS` can set this from 1 to 32. During play, the encoder pauses when NVML reports
-GPU utilization at or above 75%, and resumes after three consecutive
+gate; `VODKA_NTC_STARTUP_WORKERS` can set this from 1 to 32. During play, up
+to eight conversions run concurrently by default; the launcher or
+`VODKA_NTC_IN_GAME_WORKERS` can set 1 to 32. The encoders pause when NVML
+reports GPU utilization at or above 75%, and resume after three consecutive
 one-second samples below 75%. `VODKA_NTC_GPU_THRESHOLD` sets this threshold
 from 1 to 100 percent. GPU work already submitted may finish after the
 process pauses; the utilization reading includes the encoder itself.
 
-By default, a new NTC cache chain must save at least 8 KiB over its BC1 mip
-data after counting the index and metadata. `VODKA_NTC_MIN_SAVINGS_KIB`
+By default, a new NTC cache chain must save at least 5% over its native mip
+data after counting the index and metadata. `VODKA_NTC_MIN_SAVINGS_PERCENT`
 changes that threshold. Promotion to a resident-only proxy separately requires
-at least 64 KiB of estimated allocation savings; set
-`VODKA_NTC_MIN_VRAM_SAVINGS_KIB` to change it. These are conservative starting
-points, and allocation savings are not a direct measurement of physical VRAM.
+at least 5% of the native allocation size; set
+`VODKA_NTC_MIN_VRAM_SAVINGS_PERCENT` to change it. Both accept whole percentages
+from 0 to 100 and still require a positive saving. Skip records from the earlier
+fixed-byte threshold are reconsidered. Allocation savings are estimates, not a
+direct measurement of physical VRAM.
 
 Normal pipeline compilation uses native shaders and upstream worker settings.
-A verified resident chain can request an NTC shader and pipeline variant in
+A verified cache chain can request an NTC shader and pipeline variant in
 the background; native draws remain available while it is built. The supported
 probe handles selected 2D pixel samples with point or linear filtering and wrap or
-clamp addressing. Explicit-LOD samples branch between native and NTC results;
-implicit-LOD samples still execute the native sample. When a verified chain and
+clamp addressing. Supported explicit- and implicit-LOD samples branch between
+native and NTC results; implicit samples compute gradients before branching.
+When a verified chain and
 an exclusively NTC-capable draw are ready, a background promotion can replace
 the native resource with an unbacked descriptor-compatible proxy. Native
 allocations remain alive until their old descriptors and GPU submissions retire.

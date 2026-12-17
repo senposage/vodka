@@ -16130,7 +16130,7 @@ impl<'a> Lower<'a> {
         }
         let name = inst.name();
         #[cfg(all(feature = "ntc", target_os = "windows"))]
-        if self.ntc_mapped.is_some() && !matches!(name, "image_sample_l" | "image_sample_lz") {
+        if self.ntc_mapped.is_some() && !matches!(name, "image_sample" | "image_sample_l" | "image_sample_lz") {
             super::ntc_linker::needs_native_texture();
         }
         // A load or sample with no channel enabled returns the first.
@@ -16544,10 +16544,11 @@ impl<'a> Lower<'a> {
                 } else { self.s.m.f32(0) };
                 if let (Ok(index), Ok(sampler)) = (self.lane_heap_index(src, false), self.lane_heap_index(ss, true)) {
                     ntc_site = Some((index, cs[0], cs[1], lod, sampler));
+                    super::ntc_linker::note_ntc_sampler(self.sampler_place(ss));
                 }
             }
             #[cfg(all(feature = "ntc", target_os = "windows"))]
-            if self.ntc_mapped.is_some() && matches!(name, "image_sample_l" | "image_sample_lz") && ntc_site.is_none() {
+            if self.ntc_mapped.is_some() && matches!(name, "image_sample" | "image_sample_l" | "image_sample_lz") && ntc_site.is_none() {
                 super::ntc_linker::needs_native_texture();
             }
             if op == 81 && shs.len() > 1 {
@@ -16686,8 +16687,28 @@ impl<'a> Lower<'a> {
                 }
                 60 => {
                     args.extend(&os);
+                    #[cfg(all(feature = "ntc", target_os = "windows"))]
+                    if self.s.pixel && ntc_site.is_some() {
+                        // Derivatives must be taken before the mapping branch.
+                        // Explicit gradients preserve the native fallback's
+                        // anisotropic sampling in divergent control flow.
+                        let mut gradients = vec![fu; 6];
+                        for k in 0..spatial {
+                            gradients[k] = self.s.op(c, "unary.f32", Attr::ReadNone, self.s.t.f32, 83, &[cs[k]]);
+                            gradients[3 + k] = self.s.op(c, "unary.f32", Attr::ReadNone, self.s.t.f32, 84, &[cs[k]]);
+                        }
+                        args.extend(gradients);
+                        args.push(clamp);
+                        Some(("sampleGrad.f32", 63))
+                    } else {
+                        args.push(clamp);
+                        Some(("sample.f32", 60))
+                    }
+                    #[cfg(not(all(feature = "ntc", target_os = "windows")))]
+                    {
                     args.push(clamp);
                     Some(("sample.f32", 60))
+                    }
                 }
                 61 => {
                     let bias = read_bias(self)?;
@@ -16862,7 +16883,7 @@ impl<'a> Lower<'a> {
                 Some((op_name, opcode)) => {
                     let mut native_block = c;
                     #[cfg(all(feature = "ntc", target_os = "windows"))]
-                    if matches!(name, "image_sample_l" | "image_sample_lz") {
+                    if matches!(name, "image_sample" | "image_sample_l" | "image_sample_lz") {
                         if let (Some(helper), Some((index, u, v, lod, sampler))) = (self.ntc_mapped, ntc_site) {
                             let map = self.host_word(RootType::Other(super::shader::USER_NTC_MAP), 0, 0);
                             let zero = self.s.m.f32(0);
@@ -19121,7 +19142,7 @@ pub(super) mod int_image_load_tests {
         0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
     }
 
-    const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
+    pub(super) const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
         [
             0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
             125 << 25,

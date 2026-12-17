@@ -2582,6 +2582,8 @@ mod tests {
             replaced: false,
             #[cfg(feature = "ntc")]
             ntc_exclusive: false,
+            #[cfg(feature = "ntc")]
+            ntc_samplers: None,
             dxil: Default::default(),
             plan: OnceLock::new(),
         };

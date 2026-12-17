@@ -53,6 +53,7 @@ export interface LaunchOptions {
   ntcMode: 'auto' | 'on' | 'off'
   ntcStartupSeconds: number
   ntcStartupWorkers: number
+  ntcInGameWorkers: number
   ntcGpuThreshold: number
   prepareMode: 'full' | 'balanced' | 'fast'
   perfOverlay: boolean

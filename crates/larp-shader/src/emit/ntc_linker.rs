@@ -98,20 +98,35 @@ impl Runtime {
 thread_local! {
     static VARIANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static EXCLUSIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SAMPLERS: std::cell::RefCell<Option<Vec<(u8, u32)>>> = const { std::cell::RefCell::new(None) };
 }
 
 pub fn with_ntc_variant<T>(f: impl FnOnce() -> T) -> T {
-    struct Reset(bool, bool);
+    struct Reset(bool, bool, Option<Vec<(u8, u32)>>);
     impl Drop for Reset {
-        fn drop(&mut self) { VARIANT.with(|v| v.set(self.0)); EXCLUSIVE.with(|v| v.set(self.1)); }
+        fn drop(&mut self) {
+            VARIANT.with(|v| v.set(self.0)); EXCLUSIVE.with(|v| v.set(self.1));
+            SAMPLERS.with_borrow_mut(|v| *v = self.2.take());
+        }
     }
     let previous = VARIANT.with(|v| v.replace(true));
     let prior_coverage = EXCLUSIVE.with(|v| v.replace(true));
-    let _reset = Reset(previous, prior_coverage);
+    let previous_samplers = SAMPLERS.with_borrow_mut(|v| v.replace(Vec::new()));
+    let _reset = Reset(previous, prior_coverage, previous_samplers);
     f()
 }
 pub(crate) fn needs_native_texture() { EXCLUSIVE.with(|v| v.set(false)); }
 pub fn ntc_exclusive_coverage() -> bool { VARIANT.with(|v| v.get()) && EXCLUSIVE.with(|v| v.get()) }
+pub(crate) fn note_ntc_sampler(place: Option<(u8, u32)>) {
+    SAMPLERS.with_borrow_mut(|slots| match (slots.as_mut(), place) {
+        (Some(slots), Some(place)) => { if !slots.contains(&place) { slots.push(place); } }
+        (_, None) => *slots = None,
+        _ => {}
+    });
+}
+pub fn ntc_sampler_coverage() -> Option<Vec<(u8, u32)>> {
+    SAMPLERS.with_borrow(Clone::clone)
+}
 
 pub(crate) fn runtime() -> Option<&'static Runtime> {
     if !VARIANT.with(|v| v.get()) { return None; }
@@ -230,10 +245,17 @@ mod tests {
         assert!(!VARIANT.with(|v| v.get()));
         with_ntc_variant(|| {
             assert!(VARIANT.with(|v| v.get()));
-            with_ntc_variant(|| assert!(VARIANT.with(|v| v.get())));
+            note_ntc_sampler(Some((2, 3)));
+            with_ntc_variant(|| {
+                assert!(VARIANT.with(|v| v.get()));
+                note_ntc_sampler(None);
+                assert_eq!(ntc_sampler_coverage(), None);
+            });
             assert!(VARIANT.with(|v| v.get()));
+            assert_eq!(ntc_sampler_coverage(), Some(vec![(2, 3)]));
         });
         assert!(!VARIANT.with(|v| v.get()));
+        assert_eq!(ntc_sampler_coverage(), None);
     }
     #[test]
     fn version_parser_rejects_truncation_and_duplicate_parts() {

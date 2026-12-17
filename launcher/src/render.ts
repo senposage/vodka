@@ -222,7 +222,7 @@ function runtimeNote(id: 'dlss' | 'xess'): string {
 
 /** Contextual dimming rules inspired by Downhill Revived (`when` + `offHint`). */
 function getFieldDimState(key: string): { disabled: boolean; offHint?: string } {
-  if (['ntcMode', 'ntcStartupSeconds', 'ntcStartupWorkers', 'ntcGpuThreshold'].includes(key)
+  if (['ntcMode', 'ntcStartupSeconds', 'ntcStartupWorkers', 'ntcInGameWorkers', 'ntcGpuThreshold'].includes(key)
     && state.boot?.platform?.runnerChoices?.length) {
     return { disabled: true, offHint: t('Neural texture compression is available on Windows only.') }
   }
@@ -592,7 +592,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
       <div class="num-wrap ${field.unit ? 'has-unit' : ''}">
         <input id="${id}" class="input" type="number" data-option="${esc(field.key)}"
           value="${val == null ? '' : esc(val)}"
-          ${['ntcStartupSeconds', 'ntcStartupWorkers', 'ntcGpuThreshold'].includes(field.key) ? 'required' : ''}
+          ${['ntcStartupSeconds', 'ntcStartupWorkers', 'ntcInGameWorkers', 'ntcGpuThreshold'].includes(field.key) ? 'required' : ''}
           ${field.min != null ? `min="${field.min}"` : ''}
           ${field.max != null ? `max="${field.max}"` : ''}
           step="${field.control === 'integer' ? '1' : 'any'}"

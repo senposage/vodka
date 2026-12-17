@@ -142,7 +142,7 @@ struct Deferred {
 }
 static DEFERRED_QUEUED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[cfg(feature = "ntc")]
-static ENCODER_LOCK: Mutex<()> = Mutex::new(());
+static ENCODER_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 #[cfg(feature = "ntc")]
 static STARTUP_RESERVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -186,7 +186,7 @@ pub(super) fn startup_cache_pass() {
         let _ = std::fs::remove_file(&progress);
         // The in-game worker may have started while render phases were being
         // made. Never run two encoders over the same cache files.
-        let encoder = ENCODER_LOCK.try_lock().ok();
+        let encoder = ENCODER_LOCK.try_write().ok();
         let limit = std::env::var("VODKA_NTC_STARTUP_LIMIT").ok()
             .and_then(|v| v.parse::<u32>().ok()).unwrap_or(u32::MAX);
         let limit = if encoder.is_some() { limit } else { 0 };
@@ -310,18 +310,24 @@ fn deferred_sender() -> &'static std::sync::mpsc::SyncSender<Deferred> {
             crate::ntc::set_queried_textures(queued.len());
             let (encode_tx, encode_rx) = std::sync::mpsc::sync_channel::<(Key, Vec<std::path::PathBuf>)>(64);
             let inflight = std::sync::Arc::new(Mutex::new(HashSet::<Key>::new()));
-            let encoding = inflight.clone();
-            let encoder_root = root.clone();
-            let encoder_build = build.clone();
-            std::thread::Builder::new().name("ntc-cache-encoder".into()).spawn(move || {
-                for (key, paths) in encode_rx {
+            let encode_rx = std::sync::Arc::new(Mutex::new(encode_rx));
+            let worker_count = std::env::var("VODKA_NTC_IN_GAME_WORKERS").ok()
+                .and_then(|v| v.parse::<usize>().ok()).unwrap_or(8).clamp(1, 32);
+            for worker in 0..worker_count {
+                let encoding = inflight.clone();
+                let encoder_root = root.clone();
+                let encoder_build = build.clone();
+                let encode_rx = encode_rx.clone();
+                std::thread::Builder::new().name(format!("ntc-cache-encoder-{worker}")).spawn(move || {
+                loop {
+                    let Ok((key, paths)) = encode_rx.lock().unwrap_or_else(|e| e.into_inner()).recv() else { break };
                     if let Some(build) = encoder_build.as_deref() {
                         #[cfg(feature = "ntc")]
                         let _encoder = {
                             while STARTUP_RESERVED.load(Ordering::Acquire) {
                                 std::thread::sleep(std::time::Duration::from_millis(100));
                             }
-                            ENCODER_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+                            ENCODER_LOCK.read().unwrap_or_else(|e| e.into_inner())
                         };
                         match prepare_if_changed(&encoder_root, build, key, &paths) {
                             Ok(changed) => {
@@ -344,7 +350,8 @@ fn deferred_sender() -> &'static std::sync::mpsc::SyncSender<Deferred> {
                     }
                     encoding.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
                 }
-            }).ok();
+                }).ok();
+            }
             for job in rx {
                 DEFERRED_QUEUED.fetch_sub(1, Ordering::Relaxed);
                 let key = job.key;
@@ -466,8 +473,8 @@ fn prepare_if_changed(root: &std::path::Path, build: &str, key: Key,
     let mut paths = pending.to_vec();
     paths.sort();
     let mut hash = blake3::Hasher::new();
-    hash.update(b"vodka-ntc-batch-result-v2\0");
-    for name in ["VODKA_NTC_STEPS", "VODKA_NTC_BPP", "VODKA_NTC_MIN_SAVINGS_KIB"] {
+    hash.update(b"vodka-ntc-batch-result-v3-percent\0");
+    for name in ["VODKA_NTC_STEPS", "VODKA_NTC_BPP", "VODKA_NTC_MIN_SAVINGS_PERCENT"] {
         let value = std::env::var(name).unwrap_or_default();
         hash.update(&(value.len() as u64).to_le_bytes());
         hash.update(value.as_bytes());
@@ -558,7 +565,7 @@ fn prepare_chains(root: &std::path::Path, build: &str, pending: &[std::path::Pat
         .arg("--cli").arg(cli).arg("--game-build").arg(build);
     if let Some(steps) = std::env::var_os("VODKA_NTC_STEPS") { command.arg("--steps").arg(steps); }
     if let Some(bpp) = std::env::var_os("VODKA_NTC_BPP") { command.arg("--bpp").arg(bpp); }
-    let mut child = command.env("PYTHONUTF8", "1").env("VODKA_NTC_PARENT_PID", std::process::id().to_string()).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::inherit()).spawn()?;
+    let mut child = command.env("PYTHONUTF8", "1").env("VODKA_NTC_BACKGROUND_WORKER", "1").env("VODKA_NTC_PARENT_PID", std::process::id().to_string()).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::inherit()).spawn()?;
     let result = (|| {
         let mut stdin = child.stdin.take().ok_or_else(|| Error::other("missing batch stdin"))?;
         for path in pending {

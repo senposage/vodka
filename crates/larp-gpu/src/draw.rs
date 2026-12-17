@@ -71,7 +71,9 @@ const DEPTH_READ: u32 = 0x20;
 
 thread_local! {
     #[cfg(feature = "ntc")]
-    static NTC_READY_IN_DRAW: std::cell::RefCell<Option<std::sync::Weak<crate::ntc::Resident>>> = const { std::cell::RefCell::new(None) };
+    static NTC_READY_IN_DRAW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(feature = "ntc")]
+    static NTC_STAGE_VARIANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(feature = "ntc")]
     static NTC_TRACK_PIXEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(feature = "ntc")]
@@ -126,6 +128,19 @@ fn note_ntc_candidate(view: &View, resident: &std::sync::Arc<crate::ntc::Residen
             entries.push((view.clone(), resident.clone()));
         }
     });
+}
+
+#[cfg(feature = "ntc")]
+fn ntc_sampler_selection(
+    slots: Option<&[(u8, u32)]>,
+    mut resolve: impl FnMut(u8, u32) -> Option<u32>,
+    mut supported: impl FnMut(u32) -> bool,
+    all_supported: impl FnOnce() -> bool,
+) -> bool {
+    match slots {
+        Some(slots) => slots.iter().all(|&(slot, offset)| resolve(slot, offset).is_some_and(&mut supported)),
+        None => all_supported(),
+    }
 }
 
 /// The pixel shaders of the title's decoration bake (the title:
@@ -2546,19 +2561,39 @@ impl State {
     /// Defer a native consumer while the referenced proxy is reconstructed.
     /// An NTC-only draw also needs a mapping and supported sampler state.
     #[cfg(feature = "ntc")]
-    fn ntc_proxy_uses_ready(&self) -> bool {
+    fn ntc_proxy_uses_ready(&self, pipeline: &HostPipeline) -> bool {
         NTC_PROXY_USES.with_borrow(|uses| {
             if uses.is_empty() { return true; }
-            let samplers = if self.heaps[1] == 0 { None } else {
-                crate::descriptor::heap(self.heaps[1] as This).host()
-            };
-            let supported = samplers.is_some_and(|heap| heap.ntc_samplers_compatible());
+            let supported = self.ntc_draw_samplers_compatible(pipeline);
             let ready = supported && uses.iter().all(|(_, exclusive, mapped)| *exclusive && *mapped);
             if !ready {
                 for (view, _, _) in uses { let _ = crate::mips::request_ntc_restoration(view); }
             }
             ready
         })
+    }
+
+    /// Check only statically proven sampler slots for this pixel shader.
+    /// Dynamic or unknown indexing retains the conservative whole-heap test.
+    #[cfg(feature = "ntc")]
+    fn ntc_draw_samplers_compatible(&self, pipeline: &HostPipeline) -> bool {
+        if self.heaps[1] == 0 { return false; }
+        let heap = crate::descriptor::heap(self.heaps[1] as This);
+        if !heap.samplers() { return false; }
+        let Some(host) = heap.host() else { return false };
+        let Some(pixel) = pipeline.stages.iter().find(|stage| stage.shader.stage == "pixel") else { return false };
+        let slots = pixel.translated().ntc_samplers.as_deref();
+        let revision = host.ntc_sampler_revision();
+        let compatible = ntc_sampler_selection(slots, |table_slot, first| {
+            if table_slot == u8::MAX { Some(first) } else {
+                match self.roots_ref(false).get(usize::from(table_slot)) {
+                    Some(&Root::Table(table)) if self.heap_of(table).is_some_and(|h| std::ptr::eq(h, heap)) =>
+                        heap.index(table).and_then(|base| base.checked_add(first)),
+                    _ => None,
+                }
+            }
+        }, |index| host.ntc_sampler_supported_at(index), || host.ntc_samplers_compatible());
+        compatible && revision == host.ntc_sampler_revision()
     }
 
     /// Make resident NTC descriptors part of this command list's descriptor
@@ -2590,12 +2625,13 @@ impl State {
     fn track_ntc_view(&mut self, heap_key: usize, views: &crate::descriptor::host::HostHeap,
         native_slot: u32, view: &View) {
         note_ntc_proxy_use(view, false);
+        if NTC_TRACK_PIXEL.get() && crate::ntc::has_verified_chain(view) { NTC_READY_IN_DRAW.set(true); }
         // A descriptor slot may be rewritten to an unrelated view. Remove
         // its old mapping on every miss so subsequent draw snapshots cannot
         // sample the texture formerly at that slot.
         let candidate = (|| {
+            if !NTC_STAGE_VARIANT.get() { return None; }
             let resident = crate::ntc::request_resident(view)?;
-            if NTC_TRACK_PIXEL.get() { NTC_READY_IN_DRAW.with_borrow_mut(|seen| *seen = Some(std::sync::Arc::downgrade(&resident))); }
             let View::Placed(false, resource, desc) = view else { return None };
             let identity = crate::mips::ntc_identity(view)?;
             let (first, count) = ntc_view_mips(desc, &identity)?;
@@ -6482,7 +6518,7 @@ impl State {
         #[cfg(feature = "ntc")]
         let mut ntc_pending = None;
         #[cfg(feature = "ntc")]
-        NTC_READY_IN_DRAW.with_borrow_mut(|seen| *seen = None);
+        NTC_READY_IN_DRAW.set(false);
         if !self.bind(list, p, false) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(path, PrepFailure::Bind);
@@ -6490,15 +6526,14 @@ impl State {
         }
         #[cfg(feature = "ntc")]
         if std::ptr::eq(p, native) {
-            let seen = NTC_READY_IN_DRAW.with_borrow(|seen| seen.clone());
-            ntc_pending = crate::pipeline::ntc_pipeline(self.pipeline as This, seen);
+            ntc_pending = crate::pipeline::ntc_pipeline(self.pipeline as This, NTC_READY_IN_DRAW.get());
             if let Some(variant) = ntc_pending.as_ref().and_then(crate::pipeline::ntc_host) {
                 if self.bind(list, variant, false) { p = variant; }
                 else if !self.bind(list, native, false) { return false; }
             }
         }
         #[cfg(feature = "ntc")]
-        if !self.ntc_proxy_uses_ready() { return false; }
+        if !self.ntc_proxy_uses_ready(p) { return false; }
         if !self.input_buffers(list, p.slots, indexed) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(path, PrepFailure::Geometry);
@@ -6513,10 +6548,7 @@ impl State {
                 !translated.used.iter().any(|resource| resource.kind == ResourceType::Srv)
             }
         }) {
-            let samplers = if self.heaps[1] == 0 { None } else {
-                crate::descriptor::heap(self.heaps[1] as This).host()
-            };
-            if samplers.is_some_and(|heap| heap.ntc_samplers_compatible()) {
+            if self.ntc_draw_samplers_compatible(p) {
                 NTC_PROMOTION_CANDIDATES.with_borrow(|entries| {
                     for (view, resident) in entries {
                         crate::mips::request_ntc_promotion(view, resident.clone());
@@ -6713,6 +6745,7 @@ impl State {
                 self.seen.clear();
             }
             NTC_TRACK_PIXEL.set(false);
+            NTC_STAGE_VARIANT.set(false);
             NTC_STAGE_EXCLUSIVE.set(false);
             NTC_PROXY_USES.with_borrow_mut(Vec::clear);
             NTC_PROMOTION_CANDIDATES.with_borrow_mut(Vec::clear);
@@ -6901,6 +6934,8 @@ impl State {
         for stage in &p.stages {
             #[cfg(feature = "ntc")]
             NTC_TRACK_PIXEL.set(!compute && stage.shader.stage == "pixel");
+            #[cfg(feature = "ntc")]
+            NTC_STAGE_VARIANT.set(!compute && stage.shader.stage == "pixel" && stage.shader.ntc_variant);
             let t = stage.translated();
             #[cfg(feature = "ntc")]
             NTC_STAGE_EXCLUSIVE.set(!compute && stage.shader.stage == "pixel" && t.ntc_exclusive);
@@ -7439,7 +7474,7 @@ impl State {
             }
         }
         #[cfg(feature = "ntc")]
-        if compute && !self.ntc_proxy_uses_ready() { return false; }
+        if compute && !self.ntc_proxy_uses_ready(p) { return false; }
         self.sent.sync_epochs(compute, epochs(), p.static_data_params, p.rtas_params);
         self.sent.finish(list, compute);
         // Every stage binds snapshots from before this draw's writes. Only
@@ -13274,9 +13309,7 @@ fn readable(
     #[cfg(feature = "ntc")]
     if kind == ResourceType::Srv {
         note_ntc_proxy_use(view, false);
-        if let Some(resident) = crate::ntc::request_resident(view) {
-            if NTC_TRACK_PIXEL.get() { NTC_READY_IN_DRAW.with_borrow_mut(|seen| *seen = Some(std::sync::Arc::downgrade(&resident))); }
-        }
+        if NTC_TRACK_PIXEL.get() && crate::ntc::has_verified_chain(view) { NTC_READY_IN_DRAW.set(true); }
     }
     #[cfg(feature = "diagnostics")]
     use crate::descriptor::host::drawstat;
@@ -13725,6 +13758,18 @@ mod tests {
         assert_eq!(&words[12..20], &[4, 50, 51, 52, 3, 1, 2, 4]);
         assert_eq!(super::ntc_map_words(&entries, 99), [0, 0, 0, 0]);
     }
+    #[cfg(feature = "ntc")]
+    #[test]
+    fn ntc_sampler_check_uses_proven_slots_and_rejects_unknowns() {
+        let slots = [(2, 1), (u8::MAX, 4)];
+        let resolve = |slot, offset| if slot == 2 { Some(10 + offset) } else if slot == u8::MAX { Some(offset) } else { None };
+        assert!(super::ntc_sampler_selection(Some(&slots), resolve, |index| index == 11 || index == 4, || false));
+        assert!(!super::ntc_sampler_selection(Some(&slots), resolve, |index| index == 11, || true));
+        assert!(!super::ntc_sampler_selection(Some(&[(3, 0)]), resolve, |_| true, || true));
+        assert!(!super::ntc_sampler_selection(None, resolve, |_| true, || false));
+        assert!(super::ntc_sampler_selection(None, resolve, |_| false, || true));
+    }
+
     #[cfg(feature = "ntc")]
     #[test]
     fn ntc_uses_view_mip_range_and_refuses_unpublished_levels() {

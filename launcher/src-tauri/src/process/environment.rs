@@ -67,7 +67,7 @@ fn configure_ntc(child: &mut Command, root: &Path, launch: &config::LaunchOption
         "VODKA_NTC_LINK_SHADERS", "VODKA_NTC_SHADER_HASH", "VODKA_NTC_CACHE_DIR",
         "VODKA_NTC_DLL", "VODKA_NTC_CLI", "VODKA_NTC_HELPER_DXIL", "VODKA_NTC_TRANSCODE_DXIL",
         "VODKA_NTC_DXC_DLL", "VODKA_NTC_PYTHON", "VODKA_NTC_BATCH_HELPER", "VODKA_NTC_CHAIN_HELPER",
-        "VODKA_NTC_STARTUP_SECONDS", "VODKA_NTC_STARTUP_WORKERS", "VODKA_NTC_GPU_THRESHOLD",
+        "VODKA_NTC_STARTUP_SECONDS", "VODKA_NTC_STARTUP_WORKERS", "VODKA_NTC_IN_GAME_WORKERS", "VODKA_NTC_GPU_THRESHOLD",
     ];
     let inherited_python = std::env::var_os("VODKA_NTC_PYTHON");
     let inherited_cache = std::env::var_os("VODKA_NTC_CACHE_DIR");
@@ -99,6 +99,7 @@ fn configure_ntc(child: &mut Command, root: &Path, launch: &config::LaunchOption
         .env("VODKA_NTC_CHAIN_HELPER", base.join("tools/texture_ntc_chain.py"))
         .env("VODKA_NTC_STARTUP_SECONDS", launch.ntc_startup_seconds.to_string())
         .env("VODKA_NTC_STARTUP_WORKERS", launch.ntc_startup_workers.to_string())
+        .env("VODKA_NTC_IN_GAME_WORKERS", launch.ntc_in_game_workers.to_string())
         .env("VODKA_NTC_GPU_THRESHOLD", launch.ntc_gpu_threshold.to_string());
     Ok(())
 }

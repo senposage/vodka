@@ -427,7 +427,7 @@ pub(crate) fn promote_ntc(view: &crate::descriptor::View, resident: Arc<crate::n
         let native_bytes = native.bytes()?;
         let ntc_bytes = resident.upload.allocation_bytes;
         if !r.shown_whole || !r.changes.is_empty() || native.ntc_resident().is_some() ||
-            native_bytes <= ntc_bytes || native_bytes - ntc_bytes < crate::ntc::minimum_vram_savings() { return None; }
+            !crate::ntc::worthwhile_vram_replacement(Some(native_bytes), ntc_bytes, crate::ntc::minimum_vram_savings_percent()) { return None; }
         if let Some(name) = r.shown_name {
             let stored = m.store.by_name.get(&name)?;
             if stored.users != 1 || !Arc::ptr_eq(&stored.hosted, native) { return None; }
@@ -2417,7 +2417,7 @@ fn detile(
                     })();
                     if let Some((relative, raw)) = raw {
                         let fingerprint = experiment::raw_fingerprint(layout, relative, raw);
-                        crate::ntc::note_raw(&identity, level, &fingerprint, hosted.bytes());
+                        crate::ntc::note_raw(&identity, level, &fingerprint);
                         observed_fingerprint = Some(fingerprint);
                     }
                 }

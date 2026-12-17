@@ -1638,6 +1638,23 @@ impl HostHeap {
         }).collect()
     }
 
+    /// The same mode check for one proven sampler heap slot. Callers also
+    /// verify the heap revision after checking all slots used by the draw.
+    #[cfg(feature = "ntc")]
+    pub(crate) fn ntc_sampler_supported_at(&self, index: u32) -> bool {
+        let Some(slot) = self.sampler_made.get(index as usize) else { return false };
+        let key = slot.load(std::sync::atomic::Ordering::Acquire);
+        if key == 0 { return true; }
+        let desc = match view_at(key as u32, (key >> 32) as u32) {
+            Some(View::Sampler(words)) => crate::mip_bias::adjust(unsafe {
+                std::ptr::from_ref(&words).cast::<D3D12_SAMPLER_DESC>().read_unaligned()
+            }),
+            Some(View::ConsoleSampler(words)) => crate::mip_bias::adjust_console(&words),
+            _ => return false,
+        };
+        ntc_sampler_mode(&desc) != 0
+    }
+
     /// Conservative check for a proxy draw: every currently materialized
     /// sampler must be supported, and no sampler may change while checking.
     #[cfg(feature = "ntc")]

@@ -23,9 +23,9 @@ from pathlib import Path
 JOB = re.compile(r'([0-9a-f]{8})_(\d+)_(\d+)x(\d+)(?:_f([23457]))?_mip(\d+)_([0-9a-f]{64})\.job')
 
 
-def saves_enough(source_bytes, stored_bytes, minimum_kib):
+def saves_enough(source_bytes, stored_bytes, minimum_percent):
     saved = source_bytes - stored_bytes
-    return saved > 0 and saved >= minimum_kib * 1024
+    return saved > 0 and saved * 100 >= source_bytes * minimum_percent
 
 
 def game_running():
@@ -52,7 +52,8 @@ def startup_progress(queried, total, checked, converted):
 
 @contextlib.contextmanager
 def encoder_lock(output):
-    """Serialize cache writers across the game and a manual full pass."""
+    """Share among in-game workers; exclude startup and manual passes."""
+    shared = os.environ.get("VODKA_NTC_BACKGROUND_WORKER") == "1"
     path = output / '.ntc-encoder.lock'
     with path.open('a+b') as lock:
         if lock.tell() == 0:
@@ -64,10 +65,22 @@ def encoder_lock(output):
                 lock.seek(0)
                 if os.name == 'nt':
                     import msvcrt
-                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    import ctypes
+                    from ctypes import wintypes
+                    class Overlapped(ctypes.Structure):
+                        _fields_ = [("internal", ctypes.c_size_t), ("internal_high", ctypes.c_size_t),
+                                    ("offset", wintypes.DWORD), ("offset_high", wintypes.DWORD),
+                                    ("event", wintypes.HANDLE)]
+                    overlap = Overlapped()
+                    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+                    kernel.LockFileEx.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(Overlapped)]
+                    kernel.LockFileEx.restype = wintypes.BOOL
+                    handle = msvcrt.get_osfhandle(lock.fileno())
+                    if not kernel.LockFileEx(handle, 1 | (0 if shared else 2), 0, 1, 0, ctypes.byref(overlap)):
+                        raise ctypes.WinError(ctypes.get_last_error())
                 else:
                     import fcntl
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(lock, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
                 break
             except OSError:
                 if deadline and time.time() >= deadline:
@@ -78,7 +91,10 @@ def encoder_lock(output):
         finally:
             lock.seek(0)
             if os.name == 'nt':
-                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+                kernel.UnlockFileEx.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(Overlapped)]
+                kernel.UnlockFileEx.restype = wintypes.BOOL
+                if not kernel.UnlockFileEx(handle, 0, 1, 0, ctypes.byref(overlap)):
+                    raise ctypes.WinError(ctypes.get_last_error())
             else:
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
@@ -101,7 +117,7 @@ class StartupMemo:
     """Remember completed checks without treating stale files as cache hits."""
     def __init__(self, args):
         self.path = args.output / ('.startup-check-' + args.game_build + '.json')
-        self.settings = [args.game_build, args.steps, args.bpp, args.min_savings_kib]
+        self.settings = [args.game_build, args.steps, args.bpp, 'percent-v1', args.min_savings_percent]
         try:
             data = json.loads(self.path.read_text(encoding='utf-8'))
             self.entries = data if isinstance(data, dict) else {}
@@ -199,13 +215,13 @@ def build_group(key, levels, args, memo=None):
     suffix = '' if fmt == 1 else f'_f{fmt}'
     name = f'{asset}_{index}_{width}x{height}{suffix}_{digest.hexdigest()}'
     output = args.output / (name + '.ntc')
-    skip = args.output / (name + f'.min{args.min_savings_kib}kib.skip')
+    skip = args.output / (name + f'.min{args.min_savings_percent}pct.skip')
     if output.exists() and Path(str(output) + '.vni').exists():
         metadata = [Path(str(output) + suffix) for suffix in ('.json', '.vni')]
         cached_bytes = output.stat().st_size + sum(path.stat().st_size for path in metadata if path.exists())
         if memo:
             memo.remember(key, inputs, [output, metadata[1]] + ([metadata[0]] if metadata[0].exists() else []))
-        return 'existing' if saves_enough(sum(map(len, sources)), cached_bytes, args.min_savings_kib) else 'skipped'
+        return 'existing' if saves_enough(sum(map(len, sources)), cached_bytes, args.min_savings_percent) else 'skipped'
     if skip.exists():
         if memo: memo.remember(key, inputs, [skip])
         return 'existing'
@@ -235,8 +251,8 @@ def build_group(key, levels, args, memo=None):
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, env=env)
         metadata = [Path(str(generated) + suffix) for suffix in ('.json', '.vni')]
         stored_bytes = generated.stat().st_size + sum(path.stat().st_size for path in metadata if path.exists())
-        if not saves_enough(sum(map(len, sources)), stored_bytes, args.min_savings_kib):
-            skip.write_text(f'NTC chain saves less than {args.min_savings_kib} KiB after metadata.\n')
+        if not saves_enough(sum(map(len, sources)), stored_bytes, args.min_savings_percent):
+            skip.write_text(f'NTC chain saves less than {args.min_savings_percent}% after metadata.\n')
             if memo: memo.remember(key, inputs, [skip])
             return 'skipped'
         # Publish metadata last: a catalog scan cannot consume partial output.
@@ -255,8 +271,8 @@ def main():
     parser.add_argument('--game-build', required=True)
     parser.add_argument('--steps', type=int, default=100)
     parser.add_argument('--bpp', type=float, default=2)
-    parser.add_argument('--min-savings-kib', type=int, default=int(os.environ.get('VODKA_NTC_MIN_SAVINGS_KIB', '8')),
-                        help='minimum file saving per chain after metadata (default: 8 KiB)')
+    parser.add_argument('--min-savings-percent', type=int, default=int(os.environ.get('VODKA_NTC_MIN_SAVINGS_PERCENT', '5')),
+                        help='minimum percentage saving per chain after metadata (default: 5)')
     parser.add_argument('--limit', type=int, default=int(os.environ.get('VODKA_NTC_BATCH_LIMIT', '4')),
                         help='maximum new encodes per launch (default: 4)')
     parser.add_argument('--startup-pending', type=Path,
@@ -264,7 +280,7 @@ def main():
     parser.add_argument('--workers', type=int, default=1,
                         help='parallel encoders for an offline full pass (default: 1)')
     args = parser.parse_args()
-    if not re.fullmatch(r'[0-9a-f]{64}', args.game_build) or args.steps <= 0 or args.bpp <= 0 or args.limit < 0 or args.min_savings_kib < 0 or not 1 <= args.workers <= 32:
+    if not re.fullmatch(r'[0-9a-f]{64}', args.game_build) or args.steps <= 0 or args.bpp <= 0 or args.limit < 0 or not 0 <= args.min_savings_percent <= 100 or not 1 <= args.workers <= 32:
         parser.error('invalid game build or encoder settings')
     args.output.mkdir(parents=True, exist_ok=True)
     if os.environ.get('VODKA_NTC_FULL_PASS') == '1':
@@ -398,7 +414,11 @@ def parallel_jobs(args, work):
     successes = 0
     with ThreadPoolExecutor(max_workers=args.workers, thread_name_prefix='ntc-encoder') as pool:
         while pending or active:
-            allowed = min(workers, 1) if game_running() else workers
+            try:
+                in_game_limit = max(1, min(32, int(os.environ.get("VODKA_NTC_IN_GAME_WORKERS", "8"))))
+            except ValueError:
+                in_game_limit = 8
+            allowed = min(workers, in_game_limit) if game_running() else workers
             while pending and len(active) < allowed and checked + len(active) < args.limit:
                 key, levels, attempt = pending.popleft()
                 active[pool.submit(build_group, key, levels, args)] = (key, levels, attempt)

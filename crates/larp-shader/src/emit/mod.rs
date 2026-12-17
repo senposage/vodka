@@ -132,7 +132,7 @@ mod shader;
 #[cfg(all(feature = "ntc", target_os = "windows"))]
 mod ntc_linker;
 #[cfg(all(feature = "ntc", target_os = "windows"))]
-pub use ntc_linker::{cache_key as ntc_shader_cache_key, ntc_exclusive_coverage, with_ntc_variant};
+pub use ntc_linker::{cache_key as ntc_shader_cache_key, ntc_exclusive_coverage, ntc_sampler_coverage, with_ntc_variant};
 mod threading;
 pub mod validator;
 mod wave;

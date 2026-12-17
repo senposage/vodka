@@ -1,7 +1,7 @@
 //! Instruction lowering checks using the image-load fixture's root constants and UAV sink.
 
 use super::int_image_load_tests::{
-    dxil_names, dxil_records, emit_image_load_cs, emit_program, image_program, s_mov_b32, vop1,
+    dxil_names, dxil_records, emit_image_load_cs, emit_program, image_program, s_load_dwordx4, s_mov_b32, vop1,
     vop2, vop3,
 };
 use crate::emit::validator::Validator;
@@ -371,23 +371,48 @@ fn array_lod_reads_only_spatial_vgprs() {
 #[ignore = "requires the configured NTC helper and DXC runtime"]
 fn pixel_sample_lz_links_the_resident_mapping() {
     use crate::{io, ir, resource, structure};
-    use crate::native::{HwStage, StageIo, RootType};
+    use crate::native::{HwStage, StageIo, RootType, RootParam, UsedResource, ResourceType};
     for (opcode, expected) in [(0x27, "image_sample_lz"), (0x20, "image_sample")] {
-    let mut body: Vec<_> = (12..16).map(|s| s_mov_b32(s, 128)).collect();
+    let mut body = vec![s_mov_b32(25, 128)];
+    body.extend(s_load_dwordx4(12, 24));
     body.extend([0x3c << 26 | opcode << 18 | 1 << 8 | 1 << 3, 3 << 21 | 4 << 16 | 5 << 8 | 1]);
     body.push(vop1(1, 0, 256 + 5));
     let mut native = image_program(&body);
     native.stage = HwStage::Ps;
+    native.layout.push(RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1,
+        base_register: 0, user_data: 24, slot: 3 });
+    native.used.push(UsedResource { kind: ResourceType::Sampler, root: RootType::Table,
+        table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 4, user_data: 24, slot: 3 });
     native.io = StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, cb_shader_mask: 0, patches: vec![] };
     let program = ir::build(&native.code, false, native.vgprs).unwrap();
     assert!(program.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == expected));
     let st = structure::structure(&program).unwrap();
     let res = resource::track(&program, &native.layout, native.stage, Some(&st)).unwrap();
     let stage_io = io::raise(&program, &native).unwrap();
-    let lowered = crate::emit::with_ntc_variant(|| super::lower(&super::Parts { native: &native, p: &program, st: &st, io: &stage_io,
-        res: &res, inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0 })).unwrap();
+    let (mut lowered, exclusive, samplers) = crate::emit::with_ntc_variant(|| {
+        let lowered = super::lower(&super::Parts { native: &native, p: &program, st: &st, io: &stage_io,
+            res: &res, inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0 }).unwrap();
+        (lowered, crate::emit::ntc_exclusive_coverage(), crate::emit::ntc_sampler_coverage())
+    });
+    assert!(exclusive, "{expected} should not require an unconditional native sample; user data: {:?}; instruction: {:?}",
+        lowered.user_data, program.blocks.iter().flat_map(|b| &b.insts).find(|i| i.name() == expected));
+    assert_eq!(samplers, Some(vec![(3, 0)]), "{expected} sampler coverage");
     assert!(lowered.user_data.iter().any(|u| u.root == RootType::Other(crate::emit::USER_NTC_MAP)));
     assert!(lowered.dxil.starts_with(b"DXBC"));
+    let validator_path = std::env::var_os("VODKA_NTC_DXC_DLL").map(std::path::PathBuf::from)
+        .unwrap().with_file_name("dxil.dll");
+    Validator::load(Some(&validator_path)).unwrap().validate(&mut lowered.dxil).expect("linked NTC shader must validate");
+    if expected == "image_sample" {
+        // DXC emits abbreviated LLVM records, which the local test parser
+        // intentionally doesn't decode. Inspect the linked output with DXC.
+        let path = std::env::temp_dir().join(format!("vodka-ntc-implicit-{}.dxil", std::process::id()));
+        std::fs::write(&path, &lowered.dxil).unwrap();
+        let dxc = std::env::var_os("VODKA_NTC_DXC_EXE").expect("VODKA_NTC_DXC_EXE required for this test");
+        let output = std::process::Command::new(dxc).arg("-dumpbin").arg(&path).output().unwrap();
+        let _ = std::fs::remove_file(path);
+        assert!(output.status.success(), "DXC dump failed: {}", String::from_utf8_lossy(&output.stderr));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("dx.op.sampleGrad.f32"));
+    }
     }
 }
 

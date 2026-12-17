@@ -61,13 +61,13 @@ pub(crate) fn note_proxy_removed(handle: u64) {
 pub(crate) fn resident_generation() -> u64 { RESIDENT_GENERATION.load(std::sync::atomic::Ordering::Acquire) }
 pub(crate) fn has_resident() -> bool { RESIDENT_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0 }
 pub(crate) fn has_proxy() -> bool { PROXY_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0 }
-pub(crate) fn minimum_vram_savings() -> u64 {
-    static MINIMUM: OnceLock<u64> = OnceLock::new();
-    *MINIMUM.get_or_init(|| std::env::var("VODKA_NTC_MIN_VRAM_SAVINGS_KIB").ok()
-        .and_then(|v| v.parse::<u64>().ok()).unwrap_or(64).saturating_mul(1024))
+pub(crate) fn minimum_vram_savings_percent() -> u32 {
+    static MINIMUM: OnceLock<u32> = OnceLock::new();
+    *MINIMUM.get_or_init(|| std::env::var("VODKA_NTC_MIN_VRAM_SAVINGS_PERCENT").ok()
+        .and_then(|v| v.parse::<u32>().ok()).filter(|&v| v <= 100).unwrap_or(5))
 }
-fn worthwhile_vram_replacement(native: Option<u64>, ntc: u64, minimum: u64) -> bool {
-    native.is_some_and(|native| native > ntc && native - ntc >= minimum)
+pub(crate) fn worthwhile_vram_replacement(native: Option<u64>, ntc: u64, percent: u32) -> bool {
+    native.is_some_and(|native| native > ntc && u128::from(native - ntc) * 100 >= u128::from(native) * u128::from(percent))
 }
 pub(crate) fn proxy_created() { PROXY_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release); }
 pub(crate) fn proxy_retired() { PROXY_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Release); }
@@ -383,12 +383,6 @@ pub(crate) fn has_raw_candidate(identity: &crate::mips::NtcIdentity, mip: u32) -
     found
 }
 
-#[derive(Clone, Copy)]
-struct PayloadRequest {
-    identity: crate::mips::NtcIdentity,
-    native_allocation: Option<u64>,
-}
-
 fn raw_payload_worker() -> Option<&'static std::sync::mpsc::SyncSender<AssetKey>> {
     static WORKER: OnceLock<Option<std::sync::mpsc::SyncSender<AssetKey>>> = OnceLock::new();
     WORKER.get_or_init(|| {
@@ -421,26 +415,22 @@ fn raw_payload_worker() -> Option<&'static std::sync::mpsc::SyncSender<AssetKey>
                         loaded |= catalog.candidates[i].payload.is_some();
                     }
                 }
-                let request = raw_payload_pending().lock().unwrap_or_else(|e| e.into_inner()).remove(&asset);
+                raw_payload_pending().lock().unwrap_or_else(|e| e.into_inner()).remove(&asset);
                 if loaded { invalidate_bindings(); }
-                if let Some(request) = request {
-                    enqueue_verified(request.identity, request.native_allocation);
-                }
             }
         }).ok()?;
         Some(tx)
     }).as_ref()
 }
 
-fn raw_payload_pending() -> &'static Mutex<std::collections::HashMap<AssetKey, PayloadRequest>> {
-    static PENDING: OnceLock<Mutex<std::collections::HashMap<AssetKey, PayloadRequest>>> = OnceLock::new();
+fn raw_payload_pending() -> &'static Mutex<std::collections::HashSet<AssetKey>> {
+    static PENDING: OnceLock<Mutex<std::collections::HashSet<AssetKey>>> = OnceLock::new();
     PENDING.get_or_init(Default::default)
 }
 
 /// Verify a cached mip against the actual streamed tiled bytes. Loading the
 /// NTC file remains on a worker; the streaming thread never waits for disk.
-pub(crate) fn note_raw(identity: &crate::mips::NtcIdentity, mip: u32, fingerprint: &[u8; 32],
-    native_allocation: Option<u64>) {
+pub(crate) fn note_raw(identity: &crate::mips::NtcIdentity, mip: u32, fingerprint: &[u8; 32]) {
     let (Some(build), Some(catalog)) = (GAME_BUILD.get(), CATALOG.get()) else { return };
     let Ok(mut catalog) = catalog.try_lock() else { return };
     let asset = AssetKey::of(identity);
@@ -469,14 +459,10 @@ pub(crate) fn note_raw(identity: &crate::mips::NtcIdentity, mip: u32, fingerprin
         }
         invalidate_bindings();
     }
-    // Queue completed chains from streaming itself: descriptor fast paths
-    // need not revisit a texture just to start its resident upload.
-    enqueue_verified(*identity, native_allocation);
     if needs_payload {
         if let Some(worker) = raw_payload_worker() {
             if let Ok(mut pending) = raw_payload_pending().try_lock() {
-                let request = PayloadRequest { identity: *identity, native_allocation };
-                let is_new = pending.insert(asset, request).is_none();
+                let is_new = pending.insert(asset);
                 if is_new && worker.try_send(asset).is_err() { pending.remove(&asset); }
             }
         }
@@ -1262,7 +1248,7 @@ fn resident_worker() -> Option<&'static ResidentWorker> {
                     }
                     let native = job.native_allocation.ok_or("NTC native allocation unavailable")?;
                     let predicted = prepared.resident_allocation_bytes(&host.device)?;
-                    if !worthwhile_vram_replacement(Some(native), predicted, minimum_vram_savings()) {
+                    if !worthwhile_vram_replacement(Some(native), predicted, minimum_vram_savings_percent()) {
                         return Err("NTC replacement would not save enough VRAM".into());
                     }
                     if predicted > 128 * 1024 * 1024 { return Err("NTC texture exceeds resident budget".into()); }
@@ -1270,7 +1256,7 @@ fn resident_worker() -> Option<&'static ResidentWorker> {
                         return Err("NTC handoff lacks VRAM headroom".into());
                     }
                     let mut upload = prepared.stage(&host.device)?;
-                    if !worthwhile_vram_replacement(job.native_allocation, upload.allocation_bytes, minimum_vram_savings()) {
+                    if !worthwhile_vram_replacement(job.native_allocation, upload.allocation_bytes, minimum_vram_savings_percent()) {
                         return Err("NTC replacement would not save enough VRAM".into());
                     }
                     // Each texture owns committed resources today; reject
@@ -1354,10 +1340,11 @@ pub(crate) fn request_resident(view: &crate::descriptor::View) -> Option<Arc<Res
     enqueue_chain(identity, chain, native_allocation)
 }
 
-fn enqueue_verified(identity: crate::mips::NtcIdentity, native_allocation: Option<u64>) {
-    if let Some(chain) = ready_chain(&identity, identity.held_first..identity.full_mips) {
-        let _ = enqueue_chain(identity, chain, native_allocation);
-    }
+/// A draw can start compiling its NTC variant without allocating GPU memory.
+pub(crate) fn has_verified_chain(view: &crate::descriptor::View) -> bool {
+    if crate::mips::ntc_proxy_resident(view).is_some() { return true; }
+    let Some(identity) = crate::mips::ntc_identity(view) else { return false };
+    ready_chain(&identity, identity.held_first..identity.full_mips).is_some()
 }
 
 fn enqueue_chain(identity: crate::mips::NtcIdentity, chain: VerifiedChain, native_allocation: Option<u64>) -> Option<Arc<Resident>> {
@@ -1592,11 +1579,12 @@ mod tests {
 
     #[test]
     fn resident_admission_requires_a_real_vram_saving() {
-        assert!(!worthwhile_vram_replacement(None, 64, 1));
-        assert!(!worthwhile_vram_replacement(Some(64), 64, 0));
-        assert!(!worthwhile_vram_replacement(Some(64), 128, 1));
-        assert!(!worthwhile_vram_replacement(Some(128), 64, 65));
-        assert!(worthwhile_vram_replacement(Some(128), 64, 64));
+        assert!(!worthwhile_vram_replacement(None, 64, 5));
+        assert!(!worthwhile_vram_replacement(Some(1000), 1000, 0));
+        assert!(!worthwhile_vram_replacement(Some(1000), 1100, 5));
+        assert!(!worthwhile_vram_replacement(Some(1000), 951, 5));
+        assert!(worthwhile_vram_replacement(Some(1000), 950, 5));
+        assert!(worthwhile_vram_replacement(Some(u64::MAX), 0, 100));
     }
 
     #[test]
