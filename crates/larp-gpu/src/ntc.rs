@@ -1233,12 +1233,9 @@ fn resident_worker() -> Option<&'static ResidentWorker> {
         let (sender, receiver) = std::sync::mpsc::sync_channel::<ResidentJob>(8);
         std::thread::Builder::new().name("vodka-ntc-upload".into()).spawn(move || {
             for job in receiver {
-                // Queueing is cheap and happens as soon as the streamed
-                // mips match. GPU allocations and uploads still wait on the
-                // worker until the game leaves enough headroom.
-                while !gpu_has_headroom() {
-                    std::thread::sleep(std::time::Duration::from_millis(500));
-                }
+                // Residency is a bounded upload of an already encoded texture,
+                // not a background encode. The conversion utilization gate
+                // must not prevent a usable cache entry from ever being used.
                 let result = (|| -> Result<Resident, String> {
                     let host = crate::host::host().ok_or("host device unavailable")?;
                     let mut prepared = Prepared::load(&host.device, &dll, &job.chain.bytes)?;

@@ -755,6 +755,12 @@ pub(crate) struct State {
     ntc_map_cache: Option<(usize, usize, u64, u32)>,
     #[cfg(feature = "ntc")]
     ntc_generation: u64,
+    /// Last catalog generation for which standing descriptor tables were
+    /// revisited, and the time of that bounded refresh.
+    #[cfg(feature = "ntc")]
+    ntc_tables_generation: u64,
+    #[cfg(feature = "ntc")]
+    ntc_tables_refreshed: Option<std::time::Instant>,
     /// The host resources of the views made at single slots of the list's
     /// own that its tables' lists name (views not staged, unsigned twins):
     /// held until the list has run.
@@ -5500,6 +5506,10 @@ impl State {
             ntc_map_cache,
             #[cfg(feature = "ntc")]
             ntc_generation,
+            #[cfg(feature = "ntc")]
+            ntc_tables_generation,
+            #[cfg(feature = "ntc")]
+            ntc_tables_refreshed,
             held,
             held_raw_bufs,
             raw_list,
@@ -5607,7 +5617,7 @@ impl State {
         #[cfg(feature = "ntc")]
         ntc_bindings.clear();
         #[cfg(feature = "ntc")]
-        { *ntc_map_cache = None; *ntc_generation = 0; }
+        { *ntc_map_cache = None; *ntc_generation = 0; *ntc_tables_generation = 0; *ntc_tables_refreshed = None; }
         held.reuse();
         *held_raw_bufs = HeldRawBufs::default();
         *raw_list = 0;
@@ -6741,6 +6751,26 @@ impl State {
                 self.fed_table_srv_cache.clear();
                 self.table_srv_slot_cache.clear();
                 self.table_srv_cache_key = Default::default();
+                self.staged_memo.invalidate();
+                self.seen.clear();
+            }
+            // A standing table can bypass descriptor tracking forever after
+            // its contents become eligible. Revisit it on catalog changes,
+            // coalescing the many mip notifications during streaming.
+            if !compute && generation != self.ntc_tables_generation &&
+                self.ntc_tables_refreshed.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1)) {
+                self.ntc_tables_generation = generation;
+                self.ntc_tables_refreshed = Some(std::time::Instant::now());
+                for slot in self.table_slots.iter_mut().flatten() {
+                    slot.built.made = false;
+                    slot.built.prior = false;
+                }
+                for built in self.persistent_fast.iter_mut().flatten().chain(self.persistent.values_mut()) {
+                    built.made = false;
+                    built.prior = false;
+                }
+                self.transient_tables.invalidate();
+                self.own_table_cache.clear();
                 self.staged_memo.invalidate();
                 self.seen.clear();
             }
