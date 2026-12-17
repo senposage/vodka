@@ -352,24 +352,19 @@ impl Shader {
                     let c = larp_shader::Container::parse(&self.container).ok()?;
                     let programs = c.part(larp_shader::FourCC::DXIL)
                         .and_then(|part| larp_shader::native_programs(part.data).ok()).unwrap_or_default();
-                    let image_instructions: Vec<String> = programs.iter()
+                    // NTC inference is inlined by DXC. A shader containing many
+                    // sample sites can expand to gigabytes even with vectorized
+                    // channel decoding. Keep complex shaders on the native path
+                    // until the decoder can be shared without that expansion.
+                    let sample_sites = programs.iter()
                         .flat_map(|program| larp_shader::gfx10::decode(&program.code).unwrap_or_default())
-                        .filter(|inst| inst.name().is_some_and(|name| name.starts_with("image_")))
-                        .take(32).map(|inst| inst.text(false)).collect();
-                    let sources: Vec<String> = programs.iter().flat_map(|native| {
-                        let Some((p, resources)) = (|| {
-                            let p = larp_shader::ir::build(&native.patched_code(), native.wave64, native.vgprs).ok()?;
-                            let structured = larp_shader::structure::structure(&p).ok()?;
-                            let resources = larp_shader::resource::track(&p, &native.layout, native.stage, Some(&structured)).ok()?;
-                            Some((p, resources))
-                        })() else { return Vec::new() };
-                        resources.descriptors.iter().filter_map(|descriptor| {
-                            let instruction = p.blocks.get(descriptor.site.0)?.insts.get(descriptor.site.1)?;
-                            instruction.name().starts_with("image_").then(||
-                                format!("{} {:?} {:?}", instruction.name(), descriptor.role, descriptor.source))
-                        }).take(32).collect::<Vec<_>>()
-                    }).collect();
-                    tracing::info!(hash = %self.hash, ?image_instructions, ?sources, "NTC variant image instructions");
+                        .filter(|inst| inst.name().is_some_and(|name| matches!(name,
+                            "image_sample" | "image_sample_l" | "image_sample_lz")))
+                        .take(2).count();
+                    if sample_sites > 1 {
+                        tracing::info!(hash = %self.hash, "NTC shader has multiple sample sites; retaining native pipeline");
+                        return None;
+                    }
                     let host = crate::shader_cache::host_shader_ntc(&self.container).ok()?;
                     let mut translated = native_half(host, programs);
                     translated.ntc_exclusive = larp_shader::emit::ntc_exclusive_coverage();

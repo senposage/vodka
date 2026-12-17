@@ -16899,6 +16899,7 @@ impl<'a> Lower<'a> {
                             let probe_bit = self.s.m.i32(8);
                             let probe_flags = self.s.m.bin(c, Bin::Or, sampler_flags, probe_bit);
                             let probe = self.s.m.call(c, helper, vec![zero, map, index, u, v, lod, channel, probe_flags]);
+                            let probe = self.s.m.extract_element(c, probe, 0);
                             let bits = self.as_int(probe);
                             let zero_bits = self.s.m.i32(0);
                             let has_mapping = self.s.m.cmp(c, pred::NE, bits, zero_bits);
@@ -16906,11 +16907,11 @@ impl<'a> Lower<'a> {
                             native_block = self.s.m.new_block();
                             let join = self.s.m.new_block();
                             self.s.m.terminate(c, Term::CondBr(has_mapping, ntc_block, native_block));
+                            let decoded = self.s.m.call(ntc_block, helper,
+                                vec![zero, map, index, u, v, lod, channel, sampler_flags]);
                             let mut values = [None; 4];
                             for channel in (0..4u32).filter(|ch| dmask >> ch & 1 != 0) {
-                                let ch = self.s.m.i32(channel);
-                                values[channel as usize] = Some(self.s.m.call(ntc_block, helper,
-                                    vec![zero, map, index, u, v, lod, ch, sampler_flags]));
+                                values[channel as usize] = Some(self.s.m.extract_element(ntc_block, decoded, channel));
                             }
                             ntc_branch = Some((native_block, ntc_block, join, values));
                         }
@@ -17007,7 +17008,8 @@ impl<'a> Lower<'a> {
                 let channel = self.s.m.i32(ch);
                 let shift = self.s.m.i32(8);
                 let flags = self.s.m.bin(c, Bin::Shl, sampler, shift);
-                self.s.m.call(c, helper, vec![x, map, index, u, v, lod, channel, flags])
+                let decoded = self.s.m.call(c, helper, vec![x, map, index, u, v, lod, channel, flags]);
+                self.s.m.extract_element(c, decoded, ch)
             } else { x };
             let x = if let Some(valid) = valid_ray {
                 let black = self.s.m.f32(0);

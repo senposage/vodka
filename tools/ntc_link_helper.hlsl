@@ -7,30 +7,32 @@ int ntc_address(int p, int size, bool wrap) {
     return ((p % size) + size) % size;
 }
 
-float ntc_texel(NtcTextureSetConstants set, Texture2DArray<float4> latent, SamplerState sampler,
-                ByteAddressBuffer weights, int2 pos, int mip, uint channel, uint flags) {
+float4 ntc_texel(NtcTextureSetConstants set, Texture2DArray<float4> latent, SamplerState sampler,
+                ByteAddressBuffer weights, int2 pos, int mip, uint flags) {
     int2 dims = NtcGetTextureDimensions(set, mip);
     pos = int2(ntc_address(pos.x, dims.x, (flags & 1) != 0), ntc_address(pos.y, dims.y, (flags & 2) != 0));
     float values[NTC_MLP_OUTPUT_CHANNELS];
     bool ok = NtcSampleTextureSet(set, latent, sampler, weights, 0, pos, mip, false, values);
-    if (!ok || channel >= NTC_MLP_OUTPUT_CHANNELS) return 0;
-    float value = saturate(values[channel]);
-    return ((flags & 4) != 0 && channel < 3) ? NtcSrgbColorSpace::Decode(value) : value;
+    if (!ok) return 0;
+    float4 value = saturate(float4(values[0], values[1], values[2], values[3]));
+    if ((flags & 4) != 0) value.rgb = float3(NtcSrgbColorSpace::Decode(value.r),
+        NtcSrgbColorSpace::Decode(value.g), NtcSrgbColorSpace::Decode(value.b));
+    return value;
 }
 
-float ntc_bilinear(NtcTextureSetConstants set, Texture2DArray<float4> latent, SamplerState sampler,
-                   ByteAddressBuffer weights, float2 uv, int mip, uint channel, uint flags) {
+float4 ntc_bilinear(NtcTextureSetConstants set, Texture2DArray<float4> latent, SamplerState sampler,
+                   ByteAddressBuffer weights, float2 uv, int mip, uint flags) {
     float2 coord = uv * float2(NtcGetTextureDimensions(set, mip)) - 0.5;
     int2 p = int2(floor(coord));
     float2 f = frac(coord);
-    float a = ntc_texel(set, latent, sampler, weights, p, mip, channel, flags);
-    float b = ntc_texel(set, latent, sampler, weights, p + int2(1, 0), mip, channel, flags);
-    float c = ntc_texel(set, latent, sampler, weights, p + int2(0, 1), mip, channel, flags);
-    float d = ntc_texel(set, latent, sampler, weights, p + int2(1, 1), mip, channel, flags);
+    float4 a = ntc_texel(set, latent, sampler, weights, p, mip, flags);
+    float4 b = ntc_texel(set, latent, sampler, weights, p + int2(1, 0), mip, flags);
+    float4 c = ntc_texel(set, latent, sampler, weights, p + int2(0, 1), mip, flags);
+    float4 d = ntc_texel(set, latent, sampler, weights, p + int2(1, 1), mip, flags);
     return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
 }
 
-export float vodka_ntc_sample(uint latentIndex, uint weightIndex, uint constantIndex, uint samplerIndex,
+float4 vodka_ntc_sample_vector(uint latentIndex, uint weightIndex, uint constantIndex, uint samplerIndex,
                                float u, float v, float gameLod, uint firstGameMip, uint channel, uint flags) {
     Texture2DArray<float4> latent = ResourceDescriptorHeap[NonUniformResourceIndex(latentIndex)];
     ByteAddressBuffer weights = ResourceDescriptorHeap[NonUniformResourceIndex(weightIndex)];
@@ -41,18 +43,26 @@ export float vodka_ntc_sample(uint latentIndex, uint weightIndex, uint constantI
     if ((flags & 32) != 0) {
         int mip = min(int(floor(lod + 0.5)), count - 1);
         int2 pos = int2(floor(float2(u, v) * float2(NtcGetTextureDimensions(set, mip))));
-        return ntc_texel(set, latent, sampler, weights, pos, mip, channel, flags);
+        return ntc_texel(set, latent, sampler, weights, pos, mip, flags);
     }
     int lo = int(floor(lod)), hi = min(lo + 1, count - 1);
-    float a = ntc_bilinear(set, latent, sampler, weights, float2(u, v), lo, channel, flags);
-    float b = ntc_bilinear(set, latent, sampler, weights, float2(u, v), hi, channel, flags);
+    float4 a = ntc_bilinear(set, latent, sampler, weights, float2(u, v), lo, flags);
+    float4 b = ntc_bilinear(set, latent, sampler, weights, float2(u, v), hi, flags);
     return lerp(a, b, frac(lod));
+}
+
+// Keep the scalar entry point for the standalone decode/link fixtures.
+export float vodka_ntc_sample(uint latentIndex, uint weightIndex, uint constantIndex, uint samplerIndex,
+                              float u, float v, float gameLod, uint firstGameMip, uint channel, uint flags) {
+    if (channel >= 4) return 0;
+    return vodka_ntc_sample_vector(latentIndex, weightIndex, constantIndex, samplerIndex,
+                                   u, v, gameLod, firstGameMip, channel, flags)[channel];
 }
 
 // Native results are provided by the translated instruction. An absent
 // mapping leaves them untouched. LOD is relative to the game's SRV, while
 // each NTC chain starts at its own absolute game mip.
-export float vodka_ntc_mapped_sample(float nativeValue, uint mapIndex, uint textureIndex,
+export float4 vodka_ntc_mapped_sample(float nativeValue, uint mapIndex, uint textureIndex,
                                       float u, float v, float viewLod, uint channel, uint flags) {
     ByteAddressBuffer map = ResourceDescriptorHeap[NonUniformResourceIndex(mapIndex)];
     bool probe = (flags & 8) != 0;
@@ -83,7 +93,7 @@ export float vodka_ntc_mapped_sample(float nativeValue, uint mapIndex, uint text
         if (viewCount == 0) return probe ? 0.0 : nativeValue;
         if (probe) return 1.0;
         float gameLod = float(viewFirst) + ((flags & 64) != 0 ? 0.0 : clamp(viewLod, 0.0, float(viewCount - 1)));
-        return vodka_ntc_sample(latent, weights, constants, samplerIndex,
+        return vodka_ntc_sample_vector(latent, weights, constants, samplerIndex,
                                 u, v, gameLod, chainFirst, channel, flags);
     }
     return probe ? 0.0 : nativeValue;

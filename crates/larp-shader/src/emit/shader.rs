@@ -456,9 +456,10 @@ impl Shader {
         self.link_resource_mode = true;
         let types = vec![self.t.f32, self.t.i32, self.t.i32, self.t.f32,
             self.t.f32, self.t.f32, self.t.i32, self.t.i32];
-        let ty = self.m.func_ty(self.t.f32, types);
+        let ret = self.m.vector(4, self.t.f32);
+        let ty = self.m.func_ty(ret, types);
         self.m.ptr(ty);
-        let helper = self.m.function("\u{1}?vodka_ntc_mapped_sample@@YAMMIIMMMII@Z", ty, None, false);
+        let helper = self.m.function("\u{1}?vodka_ntc_mapped_sample@@YA?AV?$vector@M$03@@MIIMMMII@Z", ty, None, false);
         self.link_proof = Some((helper, version, vec![9, 5, 5, 9, 9, 9, 5, 5]));
         helper
     }
@@ -2130,6 +2131,7 @@ mod tests {
             let args = vec![s.m.f32(0.75f32.to_bits()), s.m.i32(3), s.m.i32(texture),
                 s.m.f32(0.37f32.to_bits()), s.m.f32(0.42f32.to_bits()), s.m.f32(1.25f32.to_bits()), s.m.i32(0), s.m.i32(3)];
             let value = s.m.call(s.entry, f, args);
+            let value = s.m.extract_element(s.entry, value, 0);
             let bits = s.m.cast(s.entry, crate::emit::bitcode::Cast::Bitcast, value, s.t.i32);
             let at = s.m.i32(offset);
             let undef = s.m.undef(s.t.i32);

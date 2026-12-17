@@ -239,6 +239,7 @@ enum Op {
     Cmp(u8, V, V),
     Select(V, V, V),
     Extract(V, u32),
+    ExtractElement(V, V),
     Call(u32, Vec<V>),
     /// Filled in later: (value, block).
     Phi(Vec<(V, usize)>),
@@ -1353,6 +1354,11 @@ impl Module {
         };
         self.push(block, ty, Op::Extract(agg, index))
     }
+    pub fn extract_element(&mut self, block: usize, vec: V, index: u32) -> V {
+        let TypeDef::Vector(_, ty) = self.types[self.type_of(vec).0 as usize] else { panic!("extractelement from non-vector") };
+        let index = self.i32(index);
+        self.push(block, ty, Op::ExtractElement(vec, index))
+    }
     pub fn call(&mut self, block: usize, f: V, args: Vec<V>) -> V {
         let V::Func(i) = f else {
             panic!("call of a non-function")
@@ -1838,6 +1844,7 @@ impl Module {
                                 | Op::Cmp(..)
                                 | Op::Select(..)
                                 | Op::Extract(..)
+                                | Op::ExtractElement(..)
                                 | Op::Gep(..) => true,
                                 Op::Load(..) | Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) | Op::Phi(..) => {
                                     false
@@ -1864,7 +1871,7 @@ impl Module {
                             }
                         };
                         match &self.insts[id as usize].op {
-                            Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) => {
+                            Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::ExtractElement(a, b) | Op::Store(a, b) => {
                                 mark_v(*a, &mut need);
                                 mark_v(*b, &mut need);
                             }
@@ -2330,6 +2337,7 @@ impl Module {
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
                     Op::Extract(a, idx) => w.record(26, &[rel(*a), u64::from(*idx)]),
+                    Op::ExtractElement(a, idx) => w.record(6, &[rel(*a), rel(*idx)]),
                     Op::Call(f, args) => {
                         r.clear();
                         r.extend([0, 1 << 15, u64::from(self.funcs[*f as usize].ty.0)]);
@@ -2395,7 +2403,7 @@ const TYPE_BLOCK: u64 = 17;
 /// Calls `f` with every value `op` reads, in operand order.
 fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
     match op {
-        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::ExtractElement(a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             f(*a);
             f(*b);
         }
@@ -2416,7 +2424,7 @@ fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
 
 fn map_operands(op: &mut Op, mut f: impl FnMut(&mut V)) {
     match op {
-        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::ExtractElement(a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             f(a);
             f(b);
         }
