@@ -55,6 +55,7 @@ export interface LaunchOptions {
   ntcStartupWorkers: number
   ntcInGameWorkers: number
   ntcGpuThreshold: number
+  ntcBpp: number
   prepareMode: 'full' | 'balanced' | 'fast'
   perfOverlay: boolean
   hidePipelineBanner: boolean

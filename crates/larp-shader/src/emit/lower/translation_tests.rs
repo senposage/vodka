@@ -419,6 +419,37 @@ fn pixel_sample_lz_links_the_resident_mapping() {
 #[cfg(all(feature = "ntc", target_os = "windows"))]
 #[test]
 #[ignore = "requires the configured NTC helper and DXC runtime"]
+fn pixel_sample_lz_maps_an_immediate_sampler() {
+    use crate::{io, ir, resource, structure};
+    use crate::native::{HwStage, StageIo, RootType};
+    let mut body = Vec::new();
+    for (register, value) in [(12, 146), (13, 12_582_912), (14, 407_896_064), (15, 0)] {
+        body.extend([s_mov_b32(register, 255), value]);
+    }
+    body.extend([0x3c << 26 | 0x27 << 18 | 1 << 8 | 1 << 3, 3 << 21 | 4 << 16 | 5 << 8 | 1]);
+    body.push(vop1(1, 0, 256 + 5));
+    let mut native = image_program(&body);
+    native.stage = HwStage::Ps;
+    native.io = StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, cb_shader_mask: 0, patches: vec![] };
+    let program = ir::build(&native.code, false, native.vgprs).unwrap();
+    let st = structure::structure(&program).unwrap();
+    let res = resource::track(&program, &native.layout, native.stage, Some(&st)).unwrap();
+    let stage_io = io::raise(&program, &native).unwrap();
+    let (mut lowered, exclusive, samplers) = crate::emit::with_ntc_variant(|| {
+        let lowered = super::lower(&super::Parts { native: &native, p: &program, st: &st, io: &stage_io,
+            res: &res, inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0 }).unwrap();
+        (lowered, crate::emit::ntc_exclusive_coverage(), crate::emit::ntc_sampler_coverage())
+    });
+    assert!(exclusive);
+    assert_eq!(samplers, Some(vec![]));
+    assert!(lowered.user_data.iter().any(|u| u.root == RootType::Other(crate::emit::USER_NTC_MAP)));
+    let validator = std::path::PathBuf::from(std::env::var_os("VODKA_NTC_DXC_DLL").unwrap()).with_file_name("dxil.dll");
+    Validator::load(Some(&validator)).unwrap().validate(&mut lowered.dxil).expect("linked NTC shader must validate");
+}
+
+#[cfg(all(feature = "ntc", target_os = "windows"))]
+#[test]
+#[ignore = "requires the configured NTC helper and DXC runtime"]
 fn unselected_pixel_shader_stays_native() {
     use crate::{io, ir, resource, structure};
     use crate::native::{HwStage, StageIo, RootType};

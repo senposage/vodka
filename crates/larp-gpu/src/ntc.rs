@@ -1344,7 +1344,35 @@ pub(crate) fn request_resident(view: &crate::descriptor::View) -> Option<Arc<Res
 pub(crate) fn has_verified_chain(view: &crate::descriptor::View) -> bool {
     if crate::mips::ntc_proxy_resident(view).is_some() { return true; }
     let Some(identity) = crate::mips::ntc_identity(view) else { return false };
-    ready_chain(&identity, identity.held_first..identity.full_mips).is_some()
+    if ready_chain(&identity, identity.held_first..identity.full_mips).is_some() {
+        static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            tracing::info!(path = format_args!("{:08x}", identity.content.path), index = identity.content.index,
+                first = identity.held_first, end = identity.full_mips, "NTC verified chain found at draw binding");
+        }
+        return true;
+    }
+    // A verified chain's CPU payload may have been evicted while its shader
+    // was compiling. Request it again when a draw needs it; never wait on disk.
+    let needs_payload = (|| {
+        let build = GAME_BUILD.get()?;
+        let catalog = CATALOG.get()?.try_lock().ok()?;
+        Some(catalog.candidates_for(&identity).any(|candidate| {
+            let range = identity.held_first..identity.full_mips;
+            candidate.payload.is_none() && candidate.index.raw_hashes.is_some() &&
+                candidate.index.matches_identity(build, &identity, range.clone()) &&
+                range.into_iter().all(|mip| candidate.verified & (1 << (mip - candidate.index.first)) != 0)
+        }))
+    })().unwrap_or(false);
+    if needs_payload {
+        if let Some(worker) = raw_payload_worker() {
+            if let Ok(mut pending) = raw_payload_pending().try_lock() {
+                let asset = AssetKey::of(&identity);
+                if pending.insert(asset) && worker.try_send(asset).is_err() { pending.remove(&asset); }
+            }
+        }
+    }
+    false
 }
 
 fn enqueue_chain(identity: crate::mips::NtcIdentity, chain: VerifiedChain, native_allocation: Option<u64>) -> Option<Arc<Resident>> {

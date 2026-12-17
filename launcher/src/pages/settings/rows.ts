@@ -162,7 +162,7 @@ export function renderSection(section: Section, filtering: boolean): string {
     case 'advanced':
       return `${filtering ? '' : `<button type="button" class="btn sm ghost reload-ini" data-action="reload-settings"
           title="${tx('Reload settings.ini from disk')}">${icons.refresh}<span>${tx('Reload INI')}</span></button>`}
-        ${group('DLSS and performance', fields(advancedEngineFields))}
+        ${group('DLSS and performance', fields(advancedEngineFields) + (state.boot?.platform?.runnerChoices?.length ? '' : `<div class="setting-row" data-row-key="ntcOffline"><div class="setting-info"><span class="setting-label">${tx('Build NTC cache offline')}</span><span class="setting-desc">${tx('Convert previously queried textures while the game is closed.')}</span></div><div class="setting-control-cell"><button type="button" class="btn sm" data-action="ntc-offline">${tx('Build cache')}</button></div></div>`))}
         ${group('Overrides & Entitlements', fields(advancedOverrideFields) + renderPathSettingRow('shaderReplace'))}`
     case 'experimental':
       return `<div class="experimental-warning" role="note">

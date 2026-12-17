@@ -216,12 +216,21 @@ pub(super) fn startup_cache_pass() {
         let budget = std::time::Duration::from_secs(seconds);
         let mut refresh_time = start;
         let mut refreshed_conversions = 0;
+        let mut escape_was_down = startup_escape_down();
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => { tracing::info!(?status, "NTC startup cache pass finished"); break; }
                 Err(error) => { tracing::warn!(%error, "NTC startup cache pass failed"); let _ = child.kill(); let _ = child.wait(); break; }
                 Ok(None) => {}
             }
+            let escape_down = startup_escape_down();
+            if escape_down && !escape_was_down {
+                let _ = child.kill();
+                let _ = child.wait();
+                tracing::info!("NTC startup cache pass stopped by Escape");
+                break;
+            }
+            escape_was_down = escape_down;
             let elapsed = start.elapsed();
             if elapsed >= budget {
                 let _ = child.kill();
@@ -262,13 +271,29 @@ fn startup_progress_panel(values: Option<&[u64]>, remaining: std::time::Duration
         Some([queried, ..]) => (format!("NTC: {queried} textures queried"), 0),
         _ => ("NTC: querying saved textures...".to_owned(), 0),
     };
-    let left = format!("{} s remaining", remaining.as_secs().saturating_add(1));
+    let left = format!("Time limit: {} s left | Esc to stop", remaining.as_secs().saturating_add(1));
     crate::overlay::show_at_top(Panel { columns: 40, rows: vec![
         Row { band: Band::Plain, spans: vec![Span { column: 0, text, tone: Tone::Text }] },
         Row { band: Band::Plain, spans: vec![Span { column: 0, text: left, tone: Tone::Dim }] },
         Row { band: Band::Meter { parts: vec![(filled, crate::overlay::accent_rgb())], mark: None, thick: 4 }, spans: Vec::new() },
     ] });
 }
+
+#[cfg(all(feature = "ntc", windows))]
+fn startup_escape_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    unsafe {
+        let window = GetForegroundWindow();
+        let mut pid = 0;
+        if window.0.is_null() { return false; }
+        GetWindowThreadProcessId(window, Some(&mut pid));
+        pid == std::process::id() && GetAsyncKeyState(i32::from(VK_ESCAPE.0)) < 0
+    }
+}
+
+#[cfg(all(feature = "ntc", not(windows)))]
+fn startup_escape_down() -> bool { false }
 
 /// Persist new candidates in a bounded writer; process only jobs that existed
 /// at startup. All image encoding and disk writes stay off the streaming path.

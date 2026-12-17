@@ -453,6 +453,19 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
   }
   if (name.startsWith('profile-')) return runProfileAction(name)
   switch (name) {
+    case 'ntc-offline': {
+      if (isBusyProcess()) { setNotice(t('Close the game before building the NTC cache offline'), true); break }
+      await flushPendingWrites()
+      if (triggerBtn) { triggerBtn.disabled = true; triggerBtn.textContent = t('Building cache…') }
+      setNotice(t('Building the NTC cache offline. This may take a while.'))
+      try {
+        const result = await invoke<string>('build_ntc_cache', { config: state.config })
+        setNotice(result)
+      } finally {
+        if (triggerBtn) { triggerBtn.disabled = false; triggerBtn.textContent = t('Build cache') }
+      }
+      break
+    }
     case 'mods-refresh':
     case 'mods-open':
     case 'mods-clear':

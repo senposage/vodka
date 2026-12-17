@@ -10360,6 +10360,14 @@ impl State {
             match take {
                 PromotedTake::Staged(taken) => {
                     let index = taken.index();
+                    // Promoted texture SRVs may already be readable, so they
+                    // can bypass `readable` and its NTC discovery hook.
+                    // Inspect the actual bound texture when this stage takes
+                    // the descriptor, without disturbing cached fast paths.
+                    #[cfg(feature = "ntc")]
+                    if NTC_TRACK_PIXEL.get() && kind == ResourceType::Srv && taken.is_texture() {
+                        self.track_ntc_view(heap_key, host, index, taken.view());
+                    }
                     let n = stage::numbered_in(base, slots, index);
                     if let Some(n) = n {
                         self.seen.named.set(n);

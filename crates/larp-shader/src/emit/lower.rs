@@ -16542,9 +16542,15 @@ impl<'a> Lower<'a> {
                     let x = addr_packed(self, coord_base, coords)?;
                     to_float(self, x)
                 } else { self.s.m.f32(0) };
-                if let (Ok(index), Ok(sampler)) = (self.lane_heap_index(src, false), self.lane_heap_index(ss, true)) {
+                let immediate = if let Source::Constant(words) = ss {
+                    super::sampler::ntc_immediate_mode(words, name == "image_sample_lz")
+                } else { None };
+                let sampler = if let Some(mode) = immediate {
+                    Some(self.s.m.i32(0x80_0000 | mode))
+                } else { self.lane_heap_index(ss, true).ok() };
+                if let (Ok(index), Some(sampler)) = (self.lane_heap_index(src, false), sampler) {
                     ntc_site = Some((index, cs[0], cs[1], lod, sampler));
-                    super::ntc_linker::note_ntc_sampler(self.sampler_place(ss));
+                    if immediate.is_none() { super::ntc_linker::note_ntc_sampler(self.sampler_place(ss)); }
                 }
             }
             #[cfg(all(feature = "ntc", target_os = "windows"))]

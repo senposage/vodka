@@ -352,6 +352,24 @@ impl Shader {
                     let c = larp_shader::Container::parse(&self.container).ok()?;
                     let programs = c.part(larp_shader::FourCC::DXIL)
                         .and_then(|part| larp_shader::native_programs(part.data).ok()).unwrap_or_default();
+                    let image_instructions: Vec<String> = programs.iter()
+                        .flat_map(|program| larp_shader::gfx10::decode(&program.code).unwrap_or_default())
+                        .filter(|inst| inst.name().is_some_and(|name| name.starts_with("image_")))
+                        .take(32).map(|inst| inst.text(false)).collect();
+                    let sources: Vec<String> = programs.iter().flat_map(|native| {
+                        let Some((p, resources)) = (|| {
+                            let p = larp_shader::ir::build(&native.patched_code(), native.wave64, native.vgprs).ok()?;
+                            let structured = larp_shader::structure::structure(&p).ok()?;
+                            let resources = larp_shader::resource::track(&p, &native.layout, native.stage, Some(&structured)).ok()?;
+                            Some((p, resources))
+                        })() else { return Vec::new() };
+                        resources.descriptors.iter().filter_map(|descriptor| {
+                            let instruction = p.blocks.get(descriptor.site.0)?.insts.get(descriptor.site.1)?;
+                            instruction.name().starts_with("image_").then(||
+                                format!("{} {:?} {:?}", instruction.name(), descriptor.role, descriptor.source))
+                        }).take(32).collect::<Vec<_>>()
+                    }).collect();
+                    tracing::info!(hash = %self.hash, ?image_instructions, ?sources, "NTC variant image instructions");
                     let host = crate::shader_cache::host_shader_ntc(&self.container).ok()?;
                     let mut translated = native_half(host, programs);
                     translated.ntc_exclusive = larp_shader::emit::ntc_exclusive_coverage();
@@ -1064,6 +1082,12 @@ pub(crate) fn ntc_pipeline(this: This, seen_verified: bool) -> Option<Arc<make::
             }
         }
         let pending = Arc::new(make::Pending::ntc_of(&p.host));
+        static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+            tracing::info!(pipeline = %pending.key(), base = %key,
+                shaders = ?p.shaders.iter().map(|shader| (shader.stage, &shader.hash)).collect::<Vec<_>>(),
+                "NTC variant requested for verified texture");
+        }
         cache.entries.insert(key.clone(), Entry { pending, used: 0, requested: false, announced: false });
     }
     cache.clock = cache.clock.wrapping_add(1);
@@ -1080,7 +1104,9 @@ pub(crate) fn ntc_pipeline(this: This, seen_verified: bool) -> Option<Arc<make::
     if !mapped {
         if !entry.announced {
             entry.announced = true;
-            tracing::warn!(pipeline = %entry.pending.key(), "NTC pipeline lacks mapped sampling; keeping native pipeline");
+            tracing::warn!(pipeline = %entry.pending.key(),
+                stages = ?host.stages.iter().map(|stage| (stage.shader.stage, &stage.shader.hash, stage.lean, stage.fallback, stage.quad)).collect::<Vec<_>>(),
+                "NTC pipeline lacks mapped sampling; keeping native pipeline");
         }
         return None;
     }

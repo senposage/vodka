@@ -57,9 +57,14 @@ export float vodka_ntc_mapped_sample(float nativeValue, uint mapIndex, uint text
     ByteAddressBuffer map = ResourceDescriptorHeap[NonUniformResourceIndex(mapIndex)];
     bool probe = (flags & 8) != 0;
     uint sourceSampler = flags >> 8;
-    uint samplerCount = map.Load(8);
-    if (sourceSampler >= samplerCount) return probe ? 0.0 : nativeValue;
-    uint mode = map.Load(map.Load(4) + sourceSampler * 4);
+    uint mode;
+    if ((sourceSampler & 0x800000) != 0) {
+        mode = sourceSampler & 0x7f;
+    } else {
+        uint samplerCount = map.Load(8);
+        if (sourceSampler >= samplerCount) return probe ? 0.0 : nativeValue;
+        mode = map.Load(map.Load(4) + sourceSampler * 4);
+    }
     if ((mode & 16) == 0) return probe ? 0.0 : nativeValue;
     flags = mode & 99;
     uint count = min(map.Load(0), 128u);

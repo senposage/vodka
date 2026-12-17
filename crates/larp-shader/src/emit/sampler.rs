@@ -72,3 +72,35 @@ impl StaticSampler {
         }
     }
 }
+
+/// Encode an immediate sampler in the NTC helper's sampler field. Zero-LOD
+/// sampling ignores mip filtering, but still needs matching min/mag filtering
+/// and addressing. Other instructions keep the conservative full LOD range.
+#[cfg(all(feature = "ntc", target_os = "windows"))]
+pub(super) fn ntc_immediate_mode(words: &[u32], zero_lod: bool) -> Option<u32> {
+    let sampler = StaticSampler::from_words(words.get(..4)?.try_into().ok()?);
+    if sampler.mip_lod_bias != 0.0 || sampler.min_lod > 0.0 ||
+        (!zero_lod && sampler.max_lod < 16.0) { return None; }
+    let point = match sampler.filter {
+        0x00 => true,
+        0x15 => false,
+        0x01 if zero_lod => true,
+        0x14 if zero_lod => false,
+        _ => return None,
+    };
+    let address = |mode| match mode { 1 => Some(1), 3 => Some(0), _ => None };
+    Some(16 | address(sampler.address[0])? | (address(sampler.address[1])? << 1) |
+        if point { 32 } else { 0 })
+}
+
+#[cfg(all(test, feature = "ntc", target_os = "windows"))]
+#[test]
+fn ntc_immediate_mode_accepts_the_game_zero_lod_samplers() {
+    let linear_mip = [146, 12_582_912, 407_896_064, 0];
+    let point_mip = [146, 12_582_912, 340_787_200, 0];
+    assert_eq!(ntc_immediate_mode(&linear_mip, true), Some(16));
+    assert_eq!(ntc_immediate_mode(&point_mip, true), Some(16));
+    assert_eq!(ntc_immediate_mode(&linear_mip, false), None);
+    assert_eq!(ntc_immediate_mode(&[147, 12_582_912, 407_896_064, 0], true), None);
+    assert_eq!(ntc_immediate_mode(&linear_mip[..3], true), None);
+}

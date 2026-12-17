@@ -6,7 +6,7 @@ The launcher can configure an NTC-enabled core under Settings → Advanced →
 Neural texture compression. Auto detects the NTC runtime, shader binaries, DXC
 and helper scripts next to the core or in its parent folder. On reports missing
 files; Off keeps native textures. The launcher also exposes the startup time
-limit, startup and in-game worker counts, and in-game GPU threshold. Python with Pillow must
+limit, startup and in-game worker counts, compression target in bits per pixel, and in-game GPU threshold. The launcher can build previously queried textures offline while the game is closed. Python with Pillow must
 be available in `python/` beside the NTC bundle or on PATH; alternatively,
 `VODKA_NTC_PYTHON` can name the Python executable.
 The NTC cache remains separate from the shader cache and saved games.
@@ -188,7 +188,7 @@ results are skipped; jobs remain available as additional mip levels arrive.
 
 Before the first world start, the NTC build scans the previous candidate
 journal in order and attempts conversions until the startup budget expires.
-The banner shows candidates checked, conversions completed and time remaining.
+The banner shows candidates checked, conversions completed and time left before the loading limit. Press Esc while the game window is focused to stop the loading pass and continue.
 The default is 360 seconds; `VODKA_NTC_STARTUP_SECONDS` sets the limit from 0
 (disabled) to 900 seconds. `VODKA_NTC_STARTUP_LIMIT` optionally caps conversion
 attempts; by default the time budget is the only limit. This pass can only

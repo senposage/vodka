@@ -1669,11 +1669,17 @@ pub(crate) fn request_ntc_background(p: Arc<Pending>) -> bool {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Arc<Pending>>(32);
         std::thread::Builder::new().name("ntc-pipeline-submit".into()).spawn(move || {
             for pending in rx {
+                let started = std::time::Instant::now();
+                static LOGGED: AtomicU64 = AtomicU64::new(0);
+                let log = LOGGED.fetch_add(1, Ordering::Relaxed) < 64;
+                if log { tracing::info!(pipeline = %pending.key(), "NTC pipeline compilation started"); }
                 let _ = pending.asked.compare_exchange(u64::MAX, crate::frame::current(), Ordering::Relaxed, Ordering::Relaxed);
                 start(&pending, REQUESTED);
                 while pending.made.get().is_none() {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
+                if log { tracing::info!(pipeline = %pending.key(), elapsed_ms = started.elapsed().as_millis() as u64,
+                    succeeded = matches!(pending.made.get(), Some(Some(_))), "NTC pipeline compilation finished"); }
             }
         }).expect("NTC pipeline submission worker");
         tx

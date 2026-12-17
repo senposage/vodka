@@ -9,6 +9,7 @@ mod first_run;
 mod hardware;
 mod instance;
 mod mods;
+mod ntc_offline;
 mod pcsetup;
 mod platform;
 mod process;
@@ -742,6 +743,7 @@ fn main() {
             save_bindings,
             reset_bindings,
             start_process,
+            ntc_offline::build_ntc_cache,
             stop_process,
             diagnostics::build_diagnostics,
             runtime_status,

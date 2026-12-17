@@ -254,6 +254,11 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'select', choices: [['auto', 'Auto'], ['on', 'On'], ['off', 'Off']],
   },
   {
+    key: 'ntcBpp', label: 'NTC compression target',
+    description: 'Requested bits per pixel; lower targets use less space but can reduce image quality.',
+    control: 'decimal', min: 0.1, max: 16, unit: 'bpp',
+  },
+  {
     key: 'ntcStartupSeconds', label: 'NTC loading time limit',
     description: 'Maximum time spent building the texture cache while loading. Zero skips the loading pass.',
     control: 'integer', min: 0, max: 900, unit: 's',
@@ -570,6 +575,7 @@ export const advancedEngineFields: string[] = [
   'prepareMode',
   'lazyPipelines',
   'ntcMode',
+  'ntcBpp',
   'ntcStartupSeconds',
   'ntcStartupWorkers',
   'ntcInGameWorkers',
